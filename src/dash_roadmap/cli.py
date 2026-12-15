@@ -1,0 +1,113 @@
+
+"""Command-line entry point for the Dash Roadmap Manager."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from .bootstrap import bootstrap
+from .config import ConfigError, load_team
+from .digest import render
+from .github_client import GitHubClient, IncompleteReadError
+from .repo_guard import scan
+from .state_guard import StateGuard, UnsafeStatePathError
+from .sync import sync
+
+
+def parser():
+    command = argparse.ArgumentParser(prog="dash-roadmap")
+    commands = command.add_subparsers(dest="command", required=True)
+    options = {}
+    for name, help_ in {
+        "bootstrap": "Plan canonical Project fields, milestones, and epics",
+        "sync": "Write a roadmap snapshot from GitHub and PR Hygiene",
+        "digest": "Render a local snapshot",
+    }.items():
+        sub = commands.add_parser(name, help=help_)
+        sub.add_argument("--team", required=True)
+        sub.add_argument("--state-dir", default=os.environ.get("DASH_ROADMAP_STATE_DIR", "~/.dash-roadmap"))
+        options[name] = sub
+    for name in ("bootstrap", "sync"):
+        options[name].add_argument("--apply", action="store_true", help="Enable the requested GitHub mutations")
+    options["bootstrap"].add_argument("--archive-plan", help="Reviewed JSON plan inside the team state directory")
+    options["bootstrap"].add_argument("--write-archive-plan", metavar="FILE",
+                                      help="Write a JSON candidate plan under the team's backups directory")
+    options["bootstrap"].add_argument("--update-due-dates", action="store_true")
+    options["sync"].add_argument("--sync-project", action="store_true")
+    options["digest"].add_argument("--format", choices=("slack", "markdown", "json"), default="slack")
+    check = commands.add_parser("check-repo", help="Scan Git objects for private runtime data")
+    mode = check.add_mutually_exclusive_group(required=True)
+    for name in ("staged", "pre-push", "tracked"):
+        mode.add_argument(f"--{name}", dest="mode", action="store_const", const=name)
+    check.add_argument("remote", nargs="*", help=argparse.SUPPRESS)
+    return command
+
+
+def config_root():
+    # Support invocations from anywhere inside the roadmap checkout.
+    try:
+        top = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], stderr=subprocess.DEVNULL,
+                                      text=True).strip()
+    except subprocess.CalledProcessError:
+        return Path.cwd()
+    return Path(top)
+
+
+def output(result):
+    print(result if isinstance(result, str) else json.dumps(result, ensure_ascii=True, indent=2))
+
+
+def main(argv=None):
+    command = parser()
+    args = command.parse_args(argv)
+    try:
+        if args.command == "check-repo":
+            if len(args.remote) > 2 or (args.remote and args.mode != "pre-push"):
+                command.error("Remote arguments are only accepted for a pre-push hook")
+            remote = args.remote[-1] if args.remote else None
+            problems = scan(args.mode, remote, sys.stdin if args.mode == "pre-push" else ())
+            for path, reason in problems:
+                print(f"{path!a}: {reason}", file=sys.stderr)
+            if not problems:
+                print("CLEAN")
+            return int(bool(problems))
+
+        state = StateGuard(args.state_dir, args.team)
+        state.validate()
+        config = load_team(args.team, config_root())
+        if args.command == "bootstrap":
+            if args.archive_plan and not args.apply:
+                command.error("--archive-plan requires --apply")
+            result = bootstrap(config, state, GitHubClient(allow_writes=args.apply), apply=args.apply,
+                               reviewed_path=args.archive_plan, write_plan=args.write_archive_plan,
+                               update_due_dates=args.update_due_dates)
+            output(result)
+        elif args.command == "sync":
+            if args.apply and not args.sync_project:
+                command.error("sync --apply requires --sync-project")
+            result = sync(config, state, GitHubClient(allow_writes=args.apply),
+                          sync_project=args.sync_project, apply=args.apply)
+            output(result)
+            return int(bool(result["github_read_errors"]))
+        else:
+            snapshot = state.read_json("roadmap-state.json")
+            if (not isinstance(snapshot, dict) or type(snapshot.get("schema_version")) is not int
+                    or snapshot["schema_version"] != 1 or snapshot.get("team") != args.team):
+                raise ValueError("Expected a version 1 snapshot for the selected team")
+            if snapshot.get("project_url") != config.project_url:
+                raise ValueError("Snapshot Project does not match the configured team")
+            output(render(snapshot, args.format, dashboard_url=config.pr_hygiene["dashboard_url"]))
+        return 0
+    except (UnsafeStatePathError, ConfigError) as exc:
+        print(f"dash-roadmap: {exc}", file=sys.stderr)
+        return 2
+    except (IncompleteReadError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+        print(f"dash-roadmap: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

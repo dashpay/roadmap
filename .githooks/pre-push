@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec uv run --locked dash-roadmap check-repo --pre-push -- "$@"
