@@ -44,7 +44,8 @@ def doc_attachment(identifier, *, url=False, title="Notes by Gemini", mime=GOOGL
 
 
 def event(identifier, summary="Platform Standup", *attachments, recurring=None, status="confirmed"):
-    row = {"id": identifier, "status": status, "summary": summary, "attachments": list(attachments)}
+    row = {"id": identifier, "status": status, "summary": summary, "attachments": list(attachments),
+           "start": {"dateTime": "2026-12-14T09:00:00+01:00"}}
     if recurring is not None:
         row["recurringEventId"] = recurring
     return row
@@ -490,3 +491,106 @@ def test_cli_without_any_source_names_both_options(state, capsys, monkeypatch):
     assert "drive.folder_id" in err and "calendar" in err
     assert bot_safe(capsys, ["fetch-transcripts", "--team", "platform", "--state-dir", root(state)]) == (
         2, {"ok": False, "error_code": "local_config_invalid"})
+
+
+# Review fixes
+
+
+def test_attachment_whose_drive_metadata_is_not_a_google_doc_is_skipped(state):
+    google = FakeGoogle([event("evt-1", "Platform Standup", doc_attachment("fake-doc"), doc_attachment("doc-one"))],
+                        [drive_file("fake-doc", T1, name="notes.txt", mime="text/plain"),
+                         drive_file("doc-one", T1, mime=GOOGLE_DOC)],
+                        {"fake-doc": b"raw media", "doc-one": b"ok"})
+    report = run(state, google)
+    assert [row["id"] for row in report["fetched"]] == ["doc-one"]
+    assert [(row["id"], row["reason"]) for row in report["skipped"]] == [("fake-doc", "not a Google Doc")]
+    assert [params for path, params, *_ in google.calls if path.startswith("/drive/v3/files/fake-doc")] == [
+        {"fields": "id,name,mimeType,modifiedTime,size", "supportsAllDrives": "true"}]
+    assert set(state.read_json(CURSOR)["files"]) == {"doc-one"}
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_calendar_export_access_errors_skip_only_that_attachment(state, status):
+    google = standard_google()
+    google.http_failures["/drive/v3/files/doc-one/export"] = HTTPStatusError("Drive HTTP error", status)
+    report = run(state, google)
+    assert [row["id"] for row in report["fetched"]] == ["doc-three"]
+    assert [(row["id"], row["reason"]) for row in report["skipped"]] == [("doc-one", "not accessible")]
+    assert set(state.read_json(CURSOR)["files"]) == {"doc-three"}
+    del google.http_failures["/drive/v3/files/doc-one/export"]
+    assert [row["id"] for row in run(state, google)["fetched"]] == ["doc-one"]
+
+
+def test_calendar_export_server_errors_still_abort(state):
+    google = standard_google()
+    google.http_failures["/drive/v3/files/doc-one/export"] = HTTPStatusError("Drive HTTP error 500", 500)
+    with pytest.raises(HTTPStatusError):
+        run(state, google)
+
+
+def test_drive_folder_export_access_errors_still_abort_even_when_also_attached(state):
+    shared = drive_file("doc-shared", T1, mime=GOOGLE_DOC)
+    google = FakeGoogle([event("evt-1", "Platform Standup", doc_attachment("doc-shared"))], [], {"doc-shared": b"x"},
+                        files=[shared], page_size=10)
+    google.http_failures["/drive/v3/files/doc-shared/export"] = HTTPStatusError("Drive HTTP error 403", 403)
+    with pytest.raises(HTTPStatusError):
+        run(state, google, folder=FOLDER)
+
+
+def test_document_text_reads_top_level_tab_titles():
+    top_level = {"title": "Transcript", "documentTab": {"body": {"content": [
+        {"paragraph": {"elements": [{"textRun": {"content": "Alice: hi\n"}}]}}]}}}
+    assert document_text({"tabs": [top_level]}) == "# Transcript\n\nAlice: hi\n"
+    preferred = top_level | {"tabProperties": {"title": "Notes"}}
+    assert document_text({"tabs": [preferred]}).startswith("# Notes\n")
+    with pytest.raises(DriveError, match="tab title"):
+        document_text({"tabs": [top_level | {"title": 5}]})
+
+
+def test_events_outside_the_start_window_are_ignored(state):
+    def at(identifier, start, doc):
+        return event(identifier, "Platform Standup", doc_attachment(doc)) | {"start": start}
+
+    google = FakeGoogle([
+        at("evt-old", {"dateTime": "2026-11-01T10:00:00+01:00"}, "doc-old"),
+        at("evt-in", {"dateTime": "2026-12-01T10:00:00+01:00"}, "doc-in"),
+        at("evt-allday-old", {"date": "2026-11-14"}, "doc-allday-old"),
+        at("evt-allday-in", {"date": "2026-11-15"}, "doc-allday-in"),
+        at("evt-future", {"dateTime": "2026-12-15T12:30:00Z"}, "doc-future"),
+    ], [drive_file(name, T1, mime=GOOGLE_DOC) for name in ("doc-old", "doc-in", "doc-allday-old", "doc-allday-in",
+                                                          "doc-future")],
+        {name: b"x" for name in ("doc-old", "doc-in", "doc-allday-old", "doc-allday-in", "doc-future")})
+    report = run(state, google)
+    assert [row["id"] for row in report["fetched"]] == ["doc-in", "doc-allday-in"]
+    assert report["calendar_events"] == 2
+    params = next(params for path, params, *_ in google.calls if path.startswith("/calendar/"))
+    assert "start(date,dateTime)" in params["fields"]
+
+
+@pytest.mark.parametrize("start", [None, "2026-12-01", {"dateTime": "yesterday"}, {"date": "12/01/2026"}, {}])
+def test_events_with_invalid_start_abort(state, start):
+    row = event("evt-1", "Platform Standup", doc_attachment("doc-one"))
+    if start is None:
+        del row["start"]
+    else:
+        row["start"] = start
+    google = FakeGoogle([row], [drive_file("doc-one", T1, mime=GOOGLE_DOC)], {"doc-one": b"x"})
+    with pytest.raises(CalendarError, match="invalid event"):
+        run(state, google)
+
+
+def test_symlinked_transcript_target_error_omits_the_file_id(state, tmp_path, capsys, monkeypatch):
+    from dash_roadmap.state_guard import UnsafeStatePathError
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("")
+    (state.team_root / "transcripts").mkdir(parents=True)
+    (state.team_root / "transcripts" / "doc-secret-id.txt").symlink_to(outside)
+    google = FakeGoogle([event("evt-1", "Platform Standup", doc_attachment("doc-secret-id"))],
+                        [drive_file("doc-secret-id", T1, mime=GOOGLE_DOC)], {"doc-secret-id": b"x"})
+    with pytest.raises(UnsafeStatePathError) as raised:
+        run(state, google)
+    assert "doc-secret-id" not in str(raised.value) and outside.read_text() == ""
+    use_google(monkeypatch, google)
+    assert cli.main(["fetch-transcripts", "--team", "platform", "--state-dir", root(state)]) == 2
+    assert "doc-secret-id" not in capsys.readouterr().err

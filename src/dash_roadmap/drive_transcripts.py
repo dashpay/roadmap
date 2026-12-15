@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from http.client import HTTPException, IncompleteRead
 from pathlib import PurePosixPath
 from urllib.error import HTTPError
@@ -44,7 +44,9 @@ FOLDER_KEY = "folder_id"
 SOURCE_KEY = "source_fingerprint"
 LIST_FIELDS = "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size)"
 METADATA_FIELDS = "id,name,mimeType,modifiedTime,size"
-EVENT_FIELDS = "nextPageToken,items(id,status,summary,recurringEventId,attachments(fileId,fileUrl,mimeType,title))"
+EVENT_FIELDS = ("nextPageToken,items(id,status,summary,recurringEventId,start(date,dateTime),"
+                "attachments(fileId,fileUrl,mimeType,title))")
+CALENDAR_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
 DOC_URL = re.compile(r"https://docs\.google\.com/document/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]+)(?:[/?#].*)?", re.ASCII)
 
 
@@ -292,9 +294,11 @@ def tab_text(tabs, out, depth):
         raise DriveError("Docs API document is nested too deeply")
     for tab in nested(tabs, list, "tab list"):
         tab = nested(tab, dict, "tab")
-        title = nested(tab.get("tabProperties"), dict, "tab").get("title")
-        if title is not None and not isinstance(title, str):
+        # Titles normally live in tabProperties; some responses carry them on the tab itself.
+        titles = (nested(tab.get("tabProperties"), dict, "tab").get("title"), tab.get("title"))
+        if any(value is not None and not isinstance(value, str) for value in titles):
             raise DriveError("Docs API returned an invalid tab title")
+        title = next((value for value in titles if value), None)
         heading = " ".join((title or "Untitled tab").split())
         out.append(f"\n# {heading}\n\n")
         body = nested(nested(tab.get("documentTab"), dict, "tab").get("body"), dict, "tab")
@@ -338,6 +342,27 @@ def attachment_file_id(attachment):
         return file_id(identifier)
     except DriveError:
         raise CalendarError("Calendar attachment has no valid Google Docs file ID") from None
+
+
+def starts_within(event, time_min, time_max):
+    """Whether an event starts inside [time_min, time_max]; Calendar's timeMin bounds the end instead."""
+    start = event.get("start")
+    if not isinstance(start, dict):
+        raise CalendarError("Calendar returned an invalid event start")
+    if isinstance(start.get("dateTime"), str):
+        try:
+            moment = timestamp(start["dateTime"])[0]
+        except ValueError:
+            raise CalendarError("Calendar returned an invalid event start") from None
+        return time_min <= moment <= time_max
+    if isinstance(start.get("date"), str) and CALENDAR_DATE.fullmatch(start["date"]):
+        try:
+            day = date.fromisoformat(start["date"])
+        except ValueError:
+            raise CalendarError("Calendar returned an invalid event start") from None
+        # All-day events carry no time zone, so they are compared by calendar date.
+        return time_min.astimezone(UTC).date() <= day <= time_max.astimezone(UTC).date()
+    raise CalendarError("Calendar returned an invalid event start")
 
 
 def calendar_event(row):
@@ -402,10 +427,11 @@ class GoogleCalendarClient:
 
         Docs are deduplicated by file ID in event start order; each is `{"id", "title"}`.
         """
-        events = self.list_events(calendar.calendar_id, now - timedelta(days=calendar.lookback_days), now)
+        time_min = now - timedelta(days=calendar.lookback_days)
+        events = self.list_events(calendar.calendar_id, time_min, now)
         matched, docs = 0, {}
         for event in events:
-            if event.get("status") == "cancelled":
+            if event.get("status") == "cancelled" or not starts_within(event, time_min, now):
                 continue
             if not calendar.matches(event.get("summary"), event.get("recurringEventId")):
                 continue
@@ -543,6 +569,10 @@ def calendar_items(local, client, calendar_client, listing, cursor, now, report)
             report["skipped"].append({"id": doc["id"], "name": doc["title"], "mime_type": GOOGLE_DOC,
                                       "modified_time": None, "reason": "not accessible"})
             continue
+        if item["mime_type"] != GOOGLE_DOC:
+            # The attachment claimed to be a Google Doc; Drive's own metadata is authoritative.
+            report["skipped"].append(summary(item, reason="not a Google Doc"))
+            continue
         items.append(item)
         known = cursor["files"].get(item["id"])
         if known is None or drive_time(item["modified_time"]) > drive_time(known["modified_time"]):
@@ -580,7 +610,7 @@ def mirror(state, local, client, *, calendar_client, dry_run, reset_cursor, now)
             seen.clear()
         seen.add(item["id"])
 
-    def process(item):
+    def process(item, attached=False):
         if not supported(item):
             report["skipped"].append(summary(item, reason="unsupported file type"))
         elif item["size"] is not None and item["size"] > MAX_BYTES:
@@ -590,13 +620,22 @@ def mirror(state, local, client, *, calendar_client, dry_run, reset_cursor, now)
         else:
             try:
                 text = normalize(client.download(item, docs_api=docs_api))
+            except HTTPStatusError as exc:
+                # A Calendar-only attachment the account cannot export stays retryable and blocks nothing.
+                if not attached or exc.status not in INACCESSIBLE_STATUSES:
+                    raise
+                report["skipped"].append(summary(item, reason="not accessible"))
             except TooLargeError:
                 report["skipped"].append(summary(item, reason=f"exceeds {MAX_BYTES} bytes"))
             except UnicodeError:
                 report["skipped"].append(summary(item, reason="not UTF-8 text"))
             else:
                 saved = f"{TRANSCRIPTS}/{item['id']}.txt"
-                state.write_bytes(saved, text)
+                try:
+                    state.write_bytes(saved, text)
+                except UnsafeStatePathError:
+                    # The underlying message names the file, which carries the Drive file ID.
+                    raise UnsafeStatePathError("Refusing to write transcript to unsafe state path") from None
                 entry = {"name": item["name"], "mime_type": item["mime_type"],
                          "modified_time": item["modified_time"],
                          "sha256": hashlib.sha256(text).hexdigest(), "saved_file": saved,
@@ -615,7 +654,7 @@ def mirror(state, local, client, *, calendar_client, dry_run, reset_cursor, now)
                 changed = True
         for item in attached_pending:
             # Attached docs are tracked per file, so they never move the Drive folder watermark.
-            changed = process(item) or changed
+            changed = process(item, attached=True) or changed
     finally:
         if changed:
             cursor["last_modified_time"] = since

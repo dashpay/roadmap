@@ -570,3 +570,15 @@ def test_cli_drift_and_digest_bind_to_the_calendar_source(state, capsys, monkeyp
     monkeypatch.setenv("DASH_ROADMAP_CALENDAR_TITLES", "Weekly sync")
     assert main(argv) == 1
     assert json.loads(capsys.readouterr().out) == {"ok": False, "error_code": "source_mismatch"}
+
+
+def test_legacy_folder_bound_input_report_is_rejected_after_adding_a_calendar(state):
+    seed_source(state, FOLDER, COMBINED_SOURCE)
+    legacy = candidate(finding(snapshot_citation())) | {REPORT_FOLDER_KEY: FOLDER}
+    state.write_json("candidate.json", legacy)
+    with pytest.raises(DriftSourceMismatchError, match="different transcript source"):
+        run_drift(make_state(), state, folder=FOLDER, fingerprint=COMBINED_SOURCE, input_report="candidate.json")
+    assert not (state.team_root / REPORT).exists()
+    state.write_json("candidate.json", legacy | {REPORT_SOURCE_KEY: COMBINED_SOURCE})
+    assert run_drift(make_state(), state, folder=FOLDER, fingerprint=COMBINED_SOURCE,
+                     input_report="candidate.json")["findings"] == 1

@@ -550,9 +550,11 @@ def run_drift(state, guard, *, folder, fingerprint=None, input_report=None, llm=
         # A report that names its source must name the active one; it is never relabeled as current.
         if isinstance(candidate, dict) and REPORT_FOLDER_KEY in candidate and candidate[REPORT_FOLDER_KEY] != folder:
             raise DriftFolderMismatchError("Input report was built from a different Google Drive folder")
-        if (isinstance(candidate, dict) and REPORT_SOURCE_KEY in candidate
-                and candidate[REPORT_SOURCE_KEY] != fingerprint):
-            raise DriftSourceMismatchError("Input report was built from a different transcript source")
+        if isinstance(candidate, dict) and (REPORT_SOURCE_KEY in candidate or REPORT_FOLDER_KEY in candidate):
+            # A folder-bound report without a fingerprint predates calendar sources: it is Drive-only.
+            declared = candidate.get(REPORT_SOURCE_KEY, source_fingerprint(folder, None))
+            if declared != fingerprint:
+                raise DriftSourceMismatchError("Input report was built from a different transcript source")
     else:
         candidate = extract_candidate(state, guard, llm or DataOnlyLLM.from_env(), allowed)
     report = verify_drift_report(candidate, state, transcript_reader(guard, allowed), now=now)

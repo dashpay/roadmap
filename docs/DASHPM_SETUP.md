@@ -67,7 +67,8 @@ document to its Calendar event instead, and the `calendar` source reads it from 
    same 10 MiB and UTF-8 checks as the Drive folder.
 
 A document found in both the Drive folder and a Calendar event is fetched once. Attached
-documents the account cannot open (HTTP 403 or 404) are skipped and counted. With
+documents that Drive does not report as Google Docs, or that the account cannot read or
+export (HTTP 403 or 404), are skipped, counted, and retried on the next run. With
 `docs_api: true`, Google Docs are read through the Docs API with
 `includeTabsContent=true` so every tab (Gemini's notes and transcript tabs) is kept, each
 under a `# <tab title>` heading; when the Docs API answers 403 or 404, or its response
