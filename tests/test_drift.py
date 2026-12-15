@@ -6,6 +6,7 @@ import pytest
 
 from dash_roadmap.cli import main
 from dash_roadmap.drift import (
+    CLASSIFICATIONS,
     REPORT,
     REPORT_FOLDER_KEY,
     SYSTEM_PROMPT,
@@ -16,6 +17,8 @@ from dash_roadmap.drift import (
     age_hours,
     build_prompt,
     llm_shape,
+    load_verified_drift,
+    prompt_state,
     run_drift,
     transcript_reader,
     verify_drift_report,
@@ -149,8 +152,10 @@ def test_rejects_unverifiable_findings_with_reason(bad, reason):
     report = verify_drift_report(candidate(good, bad), make_state(), reader())
     assert report["findings"] == [good]
     [rejected] = report["rejected_findings"]
-    assert rejected["index"] == 1 and rejected["finding"] == bad
-    assert reason in rejected["reason"]
+    assert set(rejected) == {"index", "reason", "classification"} and rejected["index"] == 1
+    expected = bad.get("classification") if isinstance(bad, dict) else None
+    assert rejected["classification"] == (expected if expected in CLASSIFICATIONS else None)
+    assert reason in rejected["reason"] and len(rejected["reason"]) <= 300
 
 
 def test_one_bad_citation_rejects_the_whole_finding():
@@ -403,3 +408,62 @@ def test_prompt_boundary_cannot_be_forged():
     second = build_prompt(copy.deepcopy(state), [(TRANSCRIPT_ID, SHA, GENERATED, TRANSCRIPT)])
     boundary = first.split('boundary="', 1)[1].split('"', 1)[0]
     assert boundary not in second
+
+
+def raw_candidate(state, body):
+    seed(state)
+    state.write_bytes("candidate.json", body.encode("ascii"))
+
+
+@pytest.mark.parametrize("bad_finding", [
+    '{"classification": "slipping", "summary": "\\ud800", "recommended_action": "x", "citations": []}',
+    '{"classification": "\\ud800", "summary": "x", "recommended_action": "x", "citations": []}',
+    '{"classification": "slipping", "summary": "x", "recommended_action": "x", "citations": '
+    '[{"type": "snapshot", "pr_key": "dashpay/platform#6807", "stage": "review", "age_hours": 1e400}]}',
+    '{"classification": "slipping", "summary": "x", "recommended_action": "x", "extra": [1e400, "\\udfff"], '
+    '"citations": []}',
+    '{"classification": "slipping", "summary": "x", "recommended_action": "x", "citations": '
+    '[{"type": "snapshot", "pr_key": "\\ud800' + "x" * 5000 + '", "stage": "review", "age_hours": 30}]}',
+])
+def test_hostile_json_values_are_rejected_and_report_still_writes(state, bad_finding):
+    good = json.dumps(finding(snapshot_citation()))
+    raw_candidate(state, f'{{"schema_version": 1, "team": "platform", "snapshot_generated_at": "{GENERATED}", '
+                         f'"findings": [{good}, {bad_finding}]}}')
+    result = run_drift(make_state(), state, folder=FOLDER, input_report="candidate.json")
+    assert result["findings"] == 1 and len(result["rejected_findings"]) == 1
+    stored = state.read_json(REPORT)
+    [rejected] = stored["rejected_findings"]
+    assert set(rejected) == {"index", "reason", "classification"} and len(rejected["reason"]) <= 300
+    (state.team_root / REPORT).read_bytes().decode("utf-8")
+
+
+def test_surrogate_strings_fail_text_validation():
+    report = verify_drift_report(candidate(finding(transcript_citation(speaker="Al\ud800ice"))),
+                                 make_state(), reader())
+    assert "speaker" in report["rejected_findings"][0]["reason"]
+
+
+def test_malformed_since_means_unknown_age_instead_of_aborting(state):
+    seed(state)
+    snapshot = make_state()
+    snapshot["epics"][0]["linked_prs"][0]["since"] = "not a timestamp"
+    assert prompt_state(snapshot)["epics"][0]["linked_prs"][0]["age_hours"] is None
+    reply = openai_reply(json.dumps(candidate(finding(snapshot_citation(age_hours=None)),
+                                              finding(snapshot_citation(age_hours=30)))))
+    llm = DataOnlyLLM("https://llm.example.invalid/v1/chat/completions", "k", "m", FakeLLM(reply))
+    result = run_drift(snapshot, state, folder=FOLDER, llm=llm)
+    assert result["findings"] == 1 and "age_hours" in result["rejected_findings"][0]["reason"]
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+def test_unsafe_drift_report_path_is_not_swallowed(state, tmp_path, kind):
+    seed(state)
+    target = state.team_root / REPORT
+    if kind == "symlink":
+        outside = tmp_path / "outside.json"
+        outside.write_text("{}")
+        target.symlink_to(outside)
+    else:
+        target.mkdir()
+    with pytest.raises(UnsafeStatePathError):
+        load_verified_drift(make_state(), state, FOLDER)

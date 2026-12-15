@@ -20,6 +20,7 @@ MAX_BYTES = 10 * 1024 * 1024
 MAX_LIST_BYTES = 8 * 1024 * 1024
 MAX_PAGES = 1000
 CURSOR = "drive-cursor.json"
+LOCK = "drive-transcripts.lock"
 TRANSCRIPTS = "transcripts"
 ENV_TOKEN = "DASH_ROADMAP_GOOGLE_ACCESS_TOKEN"
 GOOGLE_DOC = "application/vnd.google-apps.document"
@@ -246,8 +247,17 @@ def fetch_transcripts(state, local, client, *, dry_run=False, reset_cursor=False
     """Incrementally mirror supported Drive transcripts into `transcripts/<file_id>.txt`.
 
     The cursor is bound to one folder. `reset_cursor` discards it, so files fetched from a
-    previous folder are no longer tracked and drift analysis ignores them.
+    previous folder are no longer tracked and drift analysis ignores them. A real run holds the
+    team's exclusive lock from reading the cursor to writing it, so concurrent runs cannot
+    interleave transcripts and watermarks; a dry run writes nothing and takes no lock.
     """
+    if dry_run:
+        return mirror(state, local, client, dry_run=True, reset_cursor=reset_cursor)
+    with state.lock(LOCK):
+        return mirror(state, local, client, dry_run=False, reset_cursor=reset_cursor)
+
+
+def mirror(state, local, client, *, dry_run, reset_cursor):
     team = local.team
     folder = local.require_drive_folder()
     cursor = None if reset_cursor else read_cursor(state, team)

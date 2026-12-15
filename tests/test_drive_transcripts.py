@@ -1,5 +1,7 @@
+import fcntl
 import hashlib
 import json
+import os
 from http.client import IncompleteRead
 from urllib.error import URLError
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -19,6 +21,7 @@ from dash_roadmap.drive_transcripts import (
     http_get,
 )
 from dash_roadmap.local_config import LocalConfig
+from dash_roadmap.state_guard import UnsafeStatePathError
 
 FOLDER = "synthetic-drive-folder-0001"
 OTHER_FOLDER = "synthetic-drive-folder-0002"
@@ -83,6 +86,14 @@ class FakeDrive:
         return [path for path, *_ in self.calls if path != "/drive/v3/files"]
 
 
+def data_files(state):
+    """Everything under the team root except the advisory lockfile."""
+    if not state.team_root.exists():
+        return []
+    return sorted(str(path.relative_to(state.team_root)) for path in state.team_root.rglob("*")
+                  if path.name != "drive-transcripts.lock")
+
+
 def run(state, drive, folder=FOLDER, **options):
     client = DriveClient(token_provider=lambda: TOKEN, transport=drive)
     return fetch_transcripts(state, LocalConfig("platform", drive_folder=folder), client, **options)
@@ -118,7 +129,7 @@ def test_aborts_on_incomplete_or_inconsistent_listing(state, pages, message):
     drive.pages = pages
     with pytest.raises(DriveError, match=message):
         run(state, drive)
-    assert drive.downloads() == [] and not state.team_root.exists()
+    assert drive.downloads() == [] and data_files(state) == []
 
 
 def test_incremental_cursor_breaks_ties_at_identical_modified_time(state):
@@ -291,7 +302,7 @@ def test_rejects_invalid_file_ids_before_any_download_or_write(state, identifier
     drive = FakeDrive([drive_file("good-file", T1), drive_file(identifier, T1)], {"good-file": b"ok"})
     with pytest.raises(DriveError, match="Invalid Drive file ID"):
         run(state, drive)
-    assert drive.downloads() == [] and not state.team_root.exists()
+    assert drive.downloads() == [] and data_files(state) == []
 
 
 def test_dry_run_lists_without_downloading_or_moving_cursor(state):
@@ -381,3 +392,47 @@ def test_cli_prints_only_counts_and_fixed_codes(state, monkeypatch, capsys):
     drive.files.append(drive_file("three", T2, name=hostile))
     assert cli.main(["fetch-transcripts", "--team", "platform", "--state-dir", root, "--dry-run"]) == 0
     assert json.loads(capsys.readouterr().out)["would_fetch"] == 1
+
+
+LOCK = "drive-transcripts.lock"
+
+
+def test_fetch_holds_exclusive_team_lock_during_downloads_and_cursor_write(state):
+    observed = []
+
+    class LockProbe(FakeDrive):
+        def __call__(self, url, headers, limit):
+            if "/files/" in url:
+                fd = os.open(state.team_root / LOCK, os.O_RDWR)
+                try:
+                    with pytest.raises(BlockingIOError):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    observed.append(True)
+                finally:
+                    os.close(fd)
+            return super().__call__(url, headers, limit)
+
+    drive = LockProbe([drive_file("one", T1), drive_file("two", T2)], {"one": b"1", "two": b"2"})
+    run(state, drive)
+    assert observed == [True, True]
+    fd = os.open(state.team_root / LOCK, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+
+def test_dry_run_takes_no_lock(state):
+    run(state, FakeDrive([drive_file("one", T1)], {"one": b"1"}), dry_run=True)
+    assert not (state.team_root / LOCK).exists()
+
+
+def test_refuses_symlinked_transcript_lock(state, tmp_path):
+    outside = tmp_path / "outside.lock"
+    outside.write_text("")
+    state.team_root.mkdir(parents=True)
+    (state.team_root / LOCK).symlink_to(outside)
+    drive = FakeDrive([drive_file("one", T1)], {"one": b"1"})
+    with pytest.raises(UnsafeStatePathError):
+        run(state, drive)
+    assert drive.calls == []

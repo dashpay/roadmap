@@ -237,22 +237,26 @@ class StateGuard:
                 except FileNotFoundError:
                     pass
 
-    @contextmanager
     def bootstrap_lock(self):
-        with self.parent(("bootstrap.lock",), create=True) as (parent, name, ancestors):
+        return self.lock("bootstrap.lock")
+
+    @contextmanager
+    def lock(self, filename):
+        """Hold an exclusive advisory lock on a no-follow lockfile in the team root."""
+        with self.parent((component(filename),), create=True) as (parent, name, ancestors):
             check_ancestry(ancestors)
             check_target(parent, name)
             try:
                 fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                              0o600, dir_fd=parent)
             except OSError as exc:
-                raise UnsafeStatePathError("Cannot safely open the bootstrap lock") from exc
+                raise UnsafeStatePathError(f"Cannot safely open the lock {name}") from exc
             try:
                 check_regular(fd)
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 check_ancestry(ancestors)
                 if not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=parent, follow_symlinks=False)):
-                    raise UnsafeStatePathError("Bootstrap lock was replaced")
+                    raise UnsafeStatePathError(f"Lock {name} was replaced")
                 yield
             finally:
                 os.close(fd)

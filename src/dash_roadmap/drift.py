@@ -46,6 +46,7 @@ MAX_SUMMARY = 500
 MAX_ACTION = 500
 MAX_SPEAKER = 120
 MAX_QUOTE = 1000
+MAX_REASON = 300
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_PROMPT_TRANSCRIPTS = 20
@@ -98,12 +99,34 @@ def age_hours(generated_at, since):
     return (nanoseconds(generated_at) - nanoseconds(since)) // (3_600 * 10**9)
 
 
+def snapshot_age(generated_at, since):
+    """`age_hours` for a snapshot PR; an unparseable timestamp means the age is unknown."""
+    try:
+        return age_hours(generated_at, since)
+    except ValueError:
+        return None
+
+
 def text(value, label, limit):
     if not isinstance(value, str) or not value.strip():
         raise CitationError(f"{label} must be a nonempty string")
     if len(value) > limit:
         raise CitationError(f"{label} exceeds {limit} characters")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise CitationError(f"{label} is not valid UTF-8 text") from None
     return value
+
+
+def rejection(index, finding, exc):
+    """Bounded, JSON-safe summary of a rejected finding; the raw candidate is never stored."""
+    reason = str(exc).encode("utf-8", "backslashreplace").decode("utf-8")
+    if len(reason) > MAX_REASON:
+        reason = reason[:MAX_REASON - 3] + "..."
+    classification = finding.get("classification") if isinstance(finding, dict) else None
+    return {"index": index, "reason": reason,
+            "classification": classification if classification in CLASSIFICATIONS else None}
 
 
 def exact_keys(value, required, optional=()):
@@ -120,10 +143,7 @@ def verify_snapshot_citation(citation, state, prs):
         raise CitationError(f"snapshot citation PR {key!r} is not in the roadmap snapshot")
     if citation["stage"] != pr["stage"]:
         raise CitationError(f"snapshot citation stage for {key} does not match the snapshot")
-    try:
-        expected = age_hours(state["generated_at"], pr["since"])
-    except ValueError as exc:
-        raise CitationError(f"snapshot PR {key} has an invalid stage timestamp") from exc
+    expected = snapshot_age(state["generated_at"], pr["since"])
     cited = citation["age_hours"]
     if (cited is not None and type(cited) is not int) or cited != expected:
         raise CitationError(f"snapshot citation age_hours for {key} does not match the snapshot")
@@ -227,7 +247,7 @@ def verify_drift_report(candidate, state, read_transcript, *, now=None):
                 raise CitationError(f"report exceeds {MAX_FINDINGS} findings")
             accepted.append(verify_finding(finding, state, prs, transcript))
         except CitationError as exc:
-            rejected.append({"index": index, "reason": str(exc), "finding": finding})
+            rejected.append(rejection(index, finding, exc))
     return {"schema_version": 1, "team": state["team"], "snapshot_generated_at": state["generated_at"],
             "verified": True, "verified_at": isoformat(now or datetime.now(UTC)),
             "findings": accepted, "rejected_findings": rejected}
@@ -279,6 +299,9 @@ def load_verified_drift(state, guard, folder):
         report = guard.read_json(REPORT)
     except FileNotFoundError:
         return VerifiedDrift([], ["drift report not found"], 0)
+    except UnsafeStatePathError:
+        # A symlinked or non-regular report is a safety failure, not a format problem.
+        raise
     except (UnicodeError, ValueError):
         return VerifiedDrift([], ["drift report is unreadable; drift omitted"], 0)
     if not isinstance(report, dict) or report.get("verified") is not True:
@@ -428,7 +451,7 @@ def inert_json(value):
 def prompt_state(state):
     def pr_view(pr):
         return {"pr_key": pr["key"], "title": pr["title"], "stage": pr["stage"],
-                "age_hours": age_hours(state["generated_at"], pr["since"]), "lateness": pr.get("lateness"),
+                "age_hours": snapshot_age(state["generated_at"], pr["since"]), "lateness": pr.get("lateness"),
                 "blockers": pr.get("blockers", []), "author": pr.get("author")}
     return {
         "team": state["team"], "generated_at": state["generated_at"],

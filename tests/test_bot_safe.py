@@ -218,3 +218,16 @@ def test_sync_partial_exit_matches_digest_warning_conditions(state, capsys, monk
     monkeypatch.setattr(cli, "sync", lambda *args, **kwargs: result)
     code, data = bot_safe(capsys, ["sync", "--team", "platform", "--state-dir", root(state)])
     assert code == 3 and data["status"] == "partial"
+
+
+def test_bot_safe_digest_reports_unsafe_drift_report_path(state, capsys, monkeypatch, tmp_path):
+    from test_drift import make_state
+    snapshot = make_state() | {"gates": [], "pr_hygiene": {"available": True}, "recommended_actions": []}
+    state.write_json("roadmap-state.json", snapshot)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    (state.team_root / "drift-report.json").symlink_to(outside)
+    monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
+    code, data = bot_safe(capsys, ["digest", "--summary-only", "--include-drift", "--team", "platform",
+                                   "--state-dir", root(state)])
+    assert (code, data) == (2, {"ok": False, "error_code": "unsafe_state_path"})
