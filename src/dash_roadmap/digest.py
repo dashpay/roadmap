@@ -12,6 +12,11 @@ PROJECT = re.compile(r"https://github\.com/orgs/[A-Za-z0-9][A-Za-z0-9-]*/project
 DEFAULT_DASHBOARD = "https://pr-hygiene.services.dash.org/"
 NEUTRALIZE = str.maketrans({"*": "＊", "_": "＿", "~": "～", "\x60": "｀", "\u2028": " ", "\u2029": " "})
 MARKDOWN = re.compile(r"([\\[\]()#!|])")
+DRIFT_LABELS = {"on_plan": "On plan", "slipping": "Slipping", "blocked": "Blocked", "off_plan": "Off plan",
+                "scope_shift": "Scope shift"}
+DRIFT_SUMMARY = 160
+DRIFT_QUOTE = 120
+DRIFT_EVIDENCE = 2
 
 
 def plain(value, *, markdown=False):
@@ -32,6 +37,11 @@ def canonical_pr_url(key):
         return f"https://github.com/{repo}/pull/{number}"
     except (ConfigError, ValueError):
         return None
+
+
+def clip(value, limit):
+    value = " ".join(str(value).split())
+    return value if len(value) <= limit else value[:limit - 1] + "…"
 
 
 def link(url, label, markdown):
@@ -71,7 +81,28 @@ def freshness(state):
     return f"PR Hygiene as of {generated}" if generated else "Warning: PR Hygiene timestamp unavailable."
 
 
-def body_lines(state, markdown):
+def drift_line(finding, safe, markdown):
+    evidence = []
+    for citation in finding["citations"][:DRIFT_EVIDENCE]:
+        if citation["type"] == "snapshot":
+            url = canonical_pr_url(citation["pr_key"])
+            label = safe(citation["pr_key"])
+            detail = safe(citation["stage"] or "unknown stage")
+            if citation["age_hours"] is not None:
+                detail += f", {int(citation['age_hours'])}h"
+            evidence.append(f"{link(url, label, markdown) if url else label} ({detail})")
+        else:
+            quote = safe(clip(citation["quote"], DRIFT_QUOTE))
+            evidence.append(f"“{quote}” ({safe(clip(citation['speaker'], 60))})")
+    hidden = len(finding["citations"]) - DRIFT_EVIDENCE
+    if hidden > 0:
+        evidence.append(f"+{hidden} more")
+    label = DRIFT_LABELS[finding["classification"]]
+    return (f"• {label}: {safe(clip(finding['summary'], DRIFT_SUMMARY))} · Next: "
+            f"{safe(clip(finding['recommended_action'], DRIFT_SUMMARY))} · Evidence: {'; '.join(evidence)}")
+
+
+def body_lines(state, markdown, drift=()):
     def safe(value):
         return plain(value, markdown=markdown)
 
@@ -101,6 +132,10 @@ def body_lines(state, markdown):
             if action["actors"]:
                 suffix += f" · {', '.join(safe(actor) for actor in action['actors'])}"
             yield f"• {safe(action['summary'])}{suffix}", False
+    if drift:
+        yield f"{bold}{safe('Meeting & standup drift')}{bold}", True
+        for finding in drift:
+            yield drift_line(finding, safe, markdown), False
     if state["unmapped_prs"]:
         yield f"{bold}Unmapped PRs ({len(state['unmapped_prs'])}){bold}", True
         for pr in state["unmapped_prs"]:
@@ -114,7 +149,8 @@ def size(text):
     return len(text.encode("utf-8"))
 
 
-def render(state, format_="slack", *, dashboard_url=DEFAULT_DASHBOARD):
+def render(state, format_="slack", *, dashboard_url=DEFAULT_DASHBOARD, drift=None):
+    """Render the digest; `drift` is the `(findings, warnings, ...)` result of `load_verified_drift`."""
     if format_ not in {"slack", "markdown", "json"}:
         raise ValueError("Unknown digest format")
     markdown = format_ == "markdown"
@@ -127,13 +163,16 @@ def render(state, format_="slack", *, dashboard_url=DEFAULT_DASHBOARD):
     release = plain(str(state["active_release"])[:80], markdown=markdown)
     team = plain(str(state["team"])[:32], markdown=markdown)
     header = f"{bold}{team} roadmap · {release}{bold}\n{plain(freshness(state), markdown=markdown)}"
+    findings, drift_warnings = (drift[0], drift[1]) if drift else ((), ())
+    if drift_warnings:
+        header += "\n" + plain("Drift warning: " + "; ".join(drift_warnings) + ".", markdown=markdown)
     footer = " · ".join((link(state["project_url"], "Roadmap Project", markdown),
                          link(dashboard_url, "PR Hygiene dashboard", markdown)))
     budget = LIMIT - 1 - size(header) - size(footer) - size("\n\n\n\n")
     if budget < 0:
         raise ValueError("Digest header and footer exceed the message budget")
     selected, omitted = [], 0
-    lines = body_lines(state, markdown)
+    lines = body_lines(state, markdown, findings)
     for line, heading in lines:
         cost = size(line) + bool(selected)
         if cost > budget:
@@ -154,3 +193,49 @@ def render(state, format_="slack", *, dashboard_url=DEFAULT_DASHBOARD):
     if format_ == "json":
         return {"text": text, "parse": "none", "link_names": False, "unfurl_links": False, "unfurl_media": False}
     return text
+
+
+def count(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("Snapshot count must be a nonnegative integer")
+    return value
+
+
+TOTALS = ("open_prs", "linked_prs", "unmapped_prs", "unknown_prs")
+
+
+def pr_counts(state):
+    """All-PR totals recorded by sync; legacy snapshots report only the tracked subset, named as such."""
+    totals = state.get("totals")
+    if totals is not None:
+        if not isinstance(totals, dict) or set(totals) != set(TOTALS):
+            raise ValueError("Snapshot totals are invalid")
+        return {key: count(totals[key]) for key in TOTALS}
+    prs = {}
+    for epic in state["epics"]:
+        for pr in epic["linked_prs"]:
+            prs.setdefault(pr["key"], pr)
+    linked = len(prs)
+    unmapped = {pr["key"] for pr in state["unmapped_prs"]}
+    for pr in state["unmapped_prs"]:
+        prs.setdefault(pr["key"], pr)
+    return {"tracked_open_prs": len(prs), "linked_prs": linked, "unmapped_prs": len(unmapped),
+            "unknown_prs": sum(pr["hygiene_status"] == "unknown" for pr in prs.values())}
+
+
+def summary(state, drift=None):
+    """Fixed status codes and integer counts only, safe to hand to a host-privileged agent.
+
+    No titles, logins, quotes, warnings text, or model prose are included.
+    """
+    active = set(state["active_gates"])
+    gates = [gate for gate in state["gates"] if gate["name"] in active]
+    findings, drift_warnings, rejected = drift if drift else ((), (), 0)
+    warnings = int(freshness(state).startswith("Warning")) + len(drift_warnings)
+    return {
+        "team": state["team"], "status": "warning" if warnings else "ok", **pr_counts(state),
+        "epics_done": sum(count(gate["epics_done"]) for gate in gates),
+        "epics_total": sum(count(gate["epics_total"]) for gate in gates),
+        "drift_verified_count": len(findings), "drift_rejected_count": count(rejected),
+        "warnings_count": warnings,
+    }

@@ -58,6 +58,56 @@ def test_private_bindings_email_and_tokens():
     assert list(content_violations("file", b"ghp_" + b"a" * 30)) == ["credential pattern"]
 
 
+def test_setup_template_placeholders_are_clean():
+    key = b"drive:\n  folder_" + b"id: "
+    for literal in (b"REPLACE_WITH_DRIVE_FOLDER_ID", b"REPLACE_WITH_SLACK_CHANNEL_ID",
+                    b"REPLACE_WITH_SLACK_USER_ID", b"REPLACE_WITH_WORKSPACE_EMAIL"):
+        assert list(content_violations("docs/DASHPM_SETUP.md", key + b'"' + literal + b'"\n')) == []
+    for value in (b"REPLACE_WITH_SOMETHING", b"REPLACE_WITH_DRIVE_FOLDER_ID_1AbCdEfGh", b"REAL1AbCdEfGhIj"):
+        assert list(content_violations("docs/DASHPM_SETUP.md", key + b'"' + value + b'"\n')) == [
+            "Drive folder binding"]
+    root = Path(__file__).resolve().parents[1]
+    for path in ("README.md", "docs/DASHPM_SETUP.md", "skills/dashpm/SOUL.md", "skills/dashpm/roadmap-ops/SKILL.md"):
+        assert list(content_violations(path, (root / path).read_bytes())) == []
+
+
+DRIVE_ENV = b"DASH_ROADMAP_DRIVE_" + b"FOLDER_ID"
+SLACK_ENV = b"DASH_ROADMAP_SLACK_" + b"CHANNEL_ID"
+
+
+@pytest.mark.parametrize("line", [
+    DRIVE_ENV + b"=1AbCdEfGhIjKlMn",
+    b"export " + DRIVE_ENV + b"='private-folder-value'",
+    b"set -gx " + DRIVE_ENV + b" private-folder-value",
+    b"set -x " + SLACK_ENV + b' "private-channel"',
+    b"  " + SLACK_ENV + b": private-channel",
+    b'{"' + DRIVE_ENV + b'": "private-folder-value"}',
+    SLACK_ENV + b"=REPLACE_WITH_SLACK_CHANNEL_ID_REAL",
+])
+def test_detects_private_binding_environment_assignments(line):
+    assert "private binding environment variable" in list(content_violations("README.md", line))
+
+
+@pytest.mark.parametrize("line", [
+    DRIVE_ENV + b"=REPLACE_WITH_DRIVE_FOLDER_ID",
+    SLACK_ENV + b'="REPLACE_WITH_SLACK_CHANNEL_ID"',
+    DRIVE_ENV + b"=${DRIVE_FOLDER}",
+    DRIVE_ENV + b"=$DRIVE_FOLDER",
+    b"Set `" + DRIVE_ENV + b"` and `" + SLACK_ENV + b"` to override.",
+    b'ENV_DRIVE = "' + DRIVE_ENV + b'"',
+    b'monkeypatch.setenv("' + DRIVE_ENV + b'", FOLDER)',
+    DRIVE_ENV + b"=",
+])
+def test_allows_documented_environment_placeholders(line):
+    assert list(content_violations("README.md", line)) == []
+
+
+@pytest.mark.parametrize("prefix, suffix", [(b"D02E", b"7CDBCTB"), (b"W1234", b"5678")])
+def test_detects_direct_message_and_enterprise_slack_ids(prefix, suffix):
+    assert list(content_violations("config.yml", prefix + suffix)) == ["Slack ID"]
+    assert list(content_violations("config.yml", b"DASHPM WORKSPACE DOCUMENTATION")) == []
+
+
 def test_email_scan_is_fast_on_long_ascii_runs():
     data = b"a" * 65_536
     start = perf_counter()

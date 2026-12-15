@@ -49,6 +49,45 @@ requires `--update-due-dates` to replace existing due dates.
 `sync --sync-project` previews changes to the bot-owned PR Hygiene Summary
 field. Add `--apply` to write changed summaries for epics with complete data.
 
+## Transcripts, drift, and DashPM
+
+Layer B adds meeting transcripts and evidence-grounded drift findings. Private
+bindings (Slack channel, Drive folder) live in
+`$DASH_ROADMAP_STATE_DIR/teams/<team>/local.yml` or the
+`DASH_ROADMAP_DRIVE_FOLDER_ID` and `DASH_ROADMAP_SLACK_CHANNEL_ID` environment
+variables. See [the DashPM setup guide](docs/DASHPM_SETUP.md) for the template,
+credentials, and the staged Slack rollout.
+
+```sh
+uv run dash-roadmap fetch-transcripts --team platform --dry-run
+uv run dash-roadmap fetch-transcripts --team platform
+uv run dash-roadmap drift --team platform
+uv run dash-roadmap drift --team platform --input-report candidate.json --dry-run
+uv run dash-roadmap digest --team platform --include-drift
+uv run dash-roadmap digest --team platform --include-drift --summary-only
+uv run dash-roadmap digest --team platform --include-drift --post-slack
+```
+
+`fetch-transcripts` reads Google Docs and text or subtitle files (`.txt`,
+`.md`, `.vtt`, `.srt`, up to 10 MiB each) from the Drive folder using
+`DASH_ROADMAP_GOOGLE_ACCESS_TOKEN`, and tracks progress in `drive-cursor.json`.
+`drift` sends the snapshot and transcripts to a tool-less LLM API
+(`DASH_ROADMAP_LLM_URL`, `DASH_ROADMAP_LLM_API_KEY`, `DASH_ROADMAP_LLM_MODEL`),
+or verifies a candidate report with `--input-report`, and keeps only findings
+whose citations match the snapshot or a hashed transcript exactly. `digest
+--include-drift` re-verifies stored findings and warns when the report is
+stale or had rejected findings. `--summary-only` prints only a status code and
+integer counts, and `--post-slack` posts the Slack digest to
+`slack.channel_id` with `DASH_ROADMAP_SLACK_BOT_TOKEN` and prints only the
+delivery status, so an agent never reads untrusted text. `fetch-transcripts`
+and `drift` print counts only; `fetch-transcripts --reset-cursor` starts over
+after the Drive folder changes. Agents pass `--bot-safe` so stdout holds
+only fixed codes and integer counts and failures print
+`{"ok": false, "error_code": ...}` with empty stderr. `sync` exits `0` when
+complete, `3` when it wrote a snapshot with incomplete GitHub or PR Hygiene
+data, `1` when it failed without writing one, and `2` on unsafe state paths
+or invalid configuration.
+
 ## Runtime data
 
 The CLI stores runtime files under `$DASH_ROADMAP_STATE_DIR/teams/<team>/`.
@@ -56,5 +95,6 @@ The default root is `~/.dash-roadmap`. Use the same state root for all
 bootstrap processes managing a team so they share its lock. Every state
 directory must be outside Git worktrees and repositories. Keep snapshots,
 archive plans, transcripts, private channel and folder IDs, and credentials
-out of Git. The state guard refuses symlinked files and directories. On
+out of Git, including `local.yml`, `drive-cursor.json`, `transcripts/`, and
+`drift-report.json`. The state guard refuses symlinked files and directories. On
 macOS it recognizes the system-owned `/tmp` alias for `/private/tmp`.

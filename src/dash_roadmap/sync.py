@@ -341,6 +341,8 @@ def sync(config, state, client, *, sync_project=False, apply=False, hygiene_read
     prs_complete = not github_errors.keys() & config.repos.keys()
     owners = owner_states(config, epics, unmapped, hygiene, all_prs, prs_complete)
     unknown = sum(pr["hygiene_status"] == "unknown" for pr in all_prs)
+    totals = {"open_prs": len(all_prs), "linked_prs": len({pr["key"] for prs in linked.values() for pr in prs}),
+              "unmapped_prs": len(unmapped), "unknown_prs": unknown}
     missing = sum(pr.get("hygiene_error") == "missing_from_pr_hygiene" for pr in all_prs)
     snapshot = {
         "schema_version": 1, "team": config.team, "active_release": config.active_release,
@@ -350,7 +352,7 @@ def sync(config, state, client, *, sync_project=False, apply=False, hygiene_read
         "releases": list(config.releases.values()), "gates": gate_states(config, epics, now, scopes_complete),
         "epics": epics, "owners": owners, "unmapped_prs": unmapped,
         "recommended_actions": recommendations(config, epics, owners, unmapped, live_prs, github_complete),
-        "github_read_errors": github_errors,
+        "github_read_errors": github_errors, "totals": totals,
     }
     state.write_json("roadmap-state.json", snapshot)
 
@@ -375,7 +377,6 @@ def sync(config, state, client, *, sync_project=False, apply=False, hygiene_read
         warnings.append("PR Hygiene Summary field is unavailable. Run bootstrap to review missing fields")
     return {
         "team": config.team, "github_read_errors": github_errors, "pr_hygiene": snapshot["pr_hygiene"],
-        "open_prs": len(all_prs), "linked_prs": len({pr["key"] for prs in linked.values() for pr in prs}),
-        "unmapped_prs": len(unmapped), "unknown_prs": unknown, "epics": len(epics),
+        **totals, "epics": len(epics),
         "summary_updates": summary_updates, "applied_summaries": applied, "warnings": warnings,
     }
