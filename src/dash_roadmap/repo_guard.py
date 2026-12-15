@@ -31,14 +31,19 @@ DRIVE_URL = re.compile(
     rb"\bdrive\.google\.com/(?:drive/(?:u/\d+/)?folders/|open\?id=|file/d/)[A-Za-z0-9_-]{10,}",
     re.IGNORECASE,
 )
+# Links to a specific Google Doc, such as a meeting transcript attached to a Calendar event.
+DOCS_URL = re.compile(rb"\bdocs\.google\.com/document/(?:u/\d+/)?d/[A-Za-z0-9_-]{10,}", re.IGNORECASE)
 # Exact template literals documented in docs/DASHPM_SETUP.md; any other REPLACE_WITH_ value is a binding.
-TEMPLATE_PLACEHOLDERS = rb"REPLACE_WITH_(?:DRIVE_FOLDER_ID|SLACK_CHANNEL_ID|SLACK_USER_ID|WORKSPACE_EMAIL)"
+TEMPLATE_PLACEHOLDERS = (rb"REPLACE_WITH_(?:DRIVE_FOLDER_ID|SLACK_CHANNEL_ID|SLACK_USER_ID|WORKSPACE_EMAIL|"
+                         rb"CALENDAR_ID|MEETING_TITLE|RECURRING_EVENT_ID)")
+# `primary` names the token owner's own calendar and identifies nobody.
 PLACEHOLDER = re.compile(
-    rb"(?:\.\.\.|null|none|placeholder|<[^>]+>|\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|" + TEMPLATE_PLACEHOLDERS + rb")",
+    rb"(?:\.\.\.|null|none|placeholder|primary|<[^>]+>|\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|"
+    + TEMPLATE_PLACEHOLDERS + rb")",
     re.IGNORECASE,
 )
 ENV_VALUE = rb"""(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"'\x60,;]+))"""
-ENV_NAMES = rb"DASH_ROADMAP_(?:DRIVE_FOLDER_ID|SLACK_CHANNEL_ID)"
+ENV_NAMES = rb"DASH_ROADMAP_(?:DRIVE_FOLDER_ID|SLACK_CHANNEL_ID|CALENDAR_ID)"
 ENV_BINDINGS = (
     # Shell, dotenv, YAML, and JSON assignments.
     re.compile(rb"""(?<![\w-])""" + ENV_NAMES + rb"""["']?[ \t]*[:=][ \t]*""" + ENV_VALUE),
@@ -116,7 +121,7 @@ def entries(root, mode, remote=None, rows=()):
 
 
 def has_drive_binding(data):
-    if DRIVE_URL.search(data):
+    if DRIVE_URL.search(data) or DOCS_URL.search(data):
         return True
     for match in DRIVE.finditer(data):
         value = next(value.strip() for value in match.groups() if value is not None)

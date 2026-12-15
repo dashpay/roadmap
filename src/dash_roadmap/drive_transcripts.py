@@ -1,24 +1,33 @@
-"""Fetch meeting transcripts from a private Google Drive folder into local team state."""
+"""Fetch meeting transcripts from a private Google Drive folder and Google Calendar attachments."""
 
 import hashlib
 import json
 import os
 import re
+from datetime import UTC, datetime, timedelta
 from http.client import HTTPException, IncompleteRead
 from pathlib import PurePosixPath
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
 
-from .local_config import DRIVE_FOLDER_SHAPE
+from .local_config import CALENDAR_ID_SHAPE, DRIVE_FOLDER_SHAPE, source_fingerprint
 from .pr_hygiene import RejectRedirects, timestamp
 from .state_guard import UnsafeStatePathError, component
 
 API = "https://www.googleapis.com/drive/v3"
+CALENDAR_API = "https://www.googleapis.com/calendar/v3"
+DOCS_API = "https://docs.googleapis.com/v1"
 TIMEOUT = 20
 MAX_BYTES = 10 * 1024 * 1024
 MAX_LIST_BYTES = 8 * 1024 * 1024
+MAX_METADATA_BYTES = 1024 * 1024
 MAX_PAGES = 1000
+MAX_DOC_DEPTH = 32
+# Docs API failures that mean "use the Drive export instead" (no Docs API access or scope).
+DOCS_FALLBACK_STATUSES = {403, 404}
+# Drive metadata failures that mean the account cannot see an attached document.
+INACCESSIBLE_STATUSES = {403, 404}
 CURSOR = "drive-cursor.json"
 LOCK = "drive-transcripts.lock"
 TRANSCRIPTS = "transcripts"
@@ -31,7 +40,12 @@ FILE_ID = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
 SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 # Cursor key that binds the watermark to one Drive folder.
 FOLDER_KEY = "folder_id"
+# Cursor key that binds the cursor to the whole transcript-source configuration.
+SOURCE_KEY = "source_fingerprint"
 LIST_FIELDS = "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size)"
+METADATA_FIELDS = "id,name,mimeType,modifiedTime,size"
+EVENT_FIELDS = "nextPageToken,items(id,status,summary,recurringEventId,attachments(fileId,fileUrl,mimeType,title))"
+DOC_URL = re.compile(r"https://docs\.google\.com/document/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]+)(?:[/?#].*)?", re.ASCII)
 
 
 class DriveError(ValueError):
@@ -42,7 +56,23 @@ class TooLargeError(DriveError):
     """A Drive download exceeded the configured byte limit."""
 
 
-class FolderMismatchError(DriveError):
+class HTTPStatusError(DriveError):
+    """A Google API answered with an HTTP error; only the numeric status is kept."""
+
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
+class CalendarError(DriveError):
+    """Google Calendar events could not be read completely or safely."""
+
+
+class SourceMismatchError(DriveError):
+    """The cursor was built for a different transcript-source configuration than the configured one."""
+
+
+class FolderMismatchError(SourceMismatchError):
     """The cursor was built for a different Drive folder than the configured one."""
 
 
@@ -86,7 +116,8 @@ def http_get(url, headers, limit):
             except HTTPException:
                 raise DriveError("Drive response could not be read completely") from None
     except HTTPError as exc:
-        raise DriveError(f"Drive HTTP error {http_status(exc)}") from None
+        status = http_status(exc)
+        raise HTTPStatusError(f"Drive HTTP error {status}", status) from None
     except (OSError, HTTPException):
         # Covers failures from both open() (e.g. BadStatusLine) and read(); remote text is dropped.
         raise DriveError("Drive request failed") from None
@@ -171,11 +202,220 @@ class DriveClient:
             params["pageToken"] = token
         raise DriveError(f"Drive listing exceeded {MAX_PAGES} pages")
 
-    def download(self, item):
+    def metadata(self, identifier):
+        """Drive metadata for one file, in the same shape as a folder listing entry."""
+        identifier = file_id(identifier)
+        raw = self.get(f"files/{quote(identifier, safe='')}",
+                       {"fields": METADATA_FIELDS, "supportsAllDrives": "true"}, MAX_METADATA_BYTES)
+        try:
+            item = listed_file(json.loads(raw))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise DriveError("Drive returned invalid file metadata") from exc
+        if item["id"] != identifier:
+            raise DriveError("Drive returned metadata for a different file")
+        return item
+
+    def docs_text(self, identifier):
+        """Text of every tab of a Google Doc through the Docs API (`includeTabsContent=true`)."""
+        headers = {"Authorization": f"Bearer {self.token_provider()}", "Accept": "application/json"}
+        url = f"{DOCS_API}/documents/{quote(file_id(identifier), safe='')}?includeTabsContent=true"
+        raw = self.transport(url, headers, MAX_BYTES)
+        try:
+            text = document_text(json.loads(raw))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise DriveError("Docs API returned an invalid document") from exc
+        data = text.encode("utf-8")
+        if len(data) > MAX_BYTES:
+            raise TooLargeError(f"Document text exceeds {MAX_BYTES} bytes")
+        return data
+
+    def download(self, item, *, docs_api=False):
         path = f"files/{quote(file_id(item['id']), safe='')}"
         if item["mime_type"] == GOOGLE_DOC:
+            if docs_api:
+                try:
+                    return self.docs_text(item["id"])
+                except HTTPStatusError as exc:
+                    if exc.status not in DOCS_FALLBACK_STATUSES:
+                        raise
+                except TooLargeError:
+                    # Docs API JSON is far larger than the plain text, so the export may still fit.
+                    pass
             return self.get(f"{path}/export", {"mimeType": "text/plain"}, MAX_BYTES)
         return self.get(path, {"alt": "media", "supportsAllDrives": "true"}, MAX_BYTES)
+
+
+def nested(value, kind, label):
+    if value is None:
+        return kind()
+    if not isinstance(value, kind):
+        raise DriveError(f"Docs API returned an invalid {label}")
+    return value
+
+
+def content_text(content, out, depth):
+    """Append paragraph text from Docs API structural elements, descending into tables."""
+    if depth > MAX_DOC_DEPTH:
+        raise DriveError("Docs API document is nested too deeply")
+    for element in nested(content, list, "body"):
+        element = nested(element, dict, "structural element")
+        if "paragraph" in element:
+            paragraph = nested(element["paragraph"], dict, "paragraph")
+            for run in nested(paragraph.get("elements"), list, "paragraph"):
+                run = nested(run, dict, "paragraph element")
+                if "textRun" in run:
+                    value = nested(run["textRun"], dict, "text run").get("content")
+                elif "person" in run:
+                    # Smart-chip names only; e-mail addresses stay out of the transcript text.
+                    value = nested(nested(run["person"], dict, "person").get("personProperties"), dict,
+                                   "person").get("name")
+                elif "richLink" in run:
+                    value = nested(nested(run["richLink"], dict, "rich link").get("richLinkProperties"), dict,
+                                   "rich link").get("title")
+                else:
+                    continue
+                if value is not None and not isinstance(value, str):
+                    raise DriveError("Docs API returned invalid text")
+                out.append(value or "")
+        elif "table" in element:
+            table = nested(element["table"], dict, "table")
+            for row in nested(table.get("tableRows"), list, "table"):
+                for cell in nested(nested(row, dict, "table row").get("tableCells"), list, "table row"):
+                    content_text(nested(cell, dict, "table cell").get("content"), out, depth + 1)
+        elif "tableOfContents" in element:
+            content_text(nested(element["tableOfContents"], dict, "table of contents").get("content"), out,
+                         depth + 1)
+
+
+def tab_text(tabs, out, depth):
+    if depth > MAX_DOC_DEPTH:
+        raise DriveError("Docs API document is nested too deeply")
+    for tab in nested(tabs, list, "tab list"):
+        tab = nested(tab, dict, "tab")
+        title = nested(tab.get("tabProperties"), dict, "tab").get("title")
+        if title is not None and not isinstance(title, str):
+            raise DriveError("Docs API returned an invalid tab title")
+        heading = " ".join((title or "Untitled tab").split())
+        out.append(f"\n# {heading}\n\n")
+        body = nested(nested(tab.get("documentTab"), dict, "tab").get("body"), dict, "tab")
+        content_text(body.get("content"), out, depth + 1)
+        tab_text(tab.get("childTabs"), out, depth + 1)
+
+
+def document_text(document):
+    """Plain text of a Docs API document: every tab (and child tab) as a titled section.
+
+    Gemini meeting notes keep the summary and the transcript in separate tabs, which the
+    Drive plain-text export may not include.
+    """
+    document = nested(document, dict, "document")
+    out = []
+    if document.get("tabs"):
+        tab_text(document["tabs"], out, 0)
+    else:
+        content_text(nested(document.get("body"), dict, "document").get("content"), out, 0)
+    return "".join(out).lstrip("\n")
+
+
+def calendar_time(moment):
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def attachment_file_id(attachment):
+    """The Drive file ID of an attached Google Doc, or None for any other attachment."""
+    if not isinstance(attachment, dict):
+        raise CalendarError("Calendar returned an invalid attachment")
+    if attachment.get("mimeType") != GOOGLE_DOC:
+        return None
+    identifier = attachment.get("fileId")
+    if identifier is None:
+        url = attachment.get("fileUrl")
+        match = DOC_URL.fullmatch(url) if isinstance(url, str) else None
+        if match is None:
+            raise CalendarError("Calendar attachment has no valid Google Docs file ID")
+        identifier = match[1]
+    try:
+        return file_id(identifier)
+    except DriveError:
+        raise CalendarError("Calendar attachment has no valid Google Docs file ID") from None
+
+
+def calendar_event(row):
+    if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+        raise CalendarError("Calendar returned an invalid event")
+    for key in ("status", "summary", "recurringEventId"):
+        if row.get(key) is not None and not isinstance(row[key], str):
+            raise CalendarError("Calendar returned an invalid event")
+    if not isinstance(row.get("attachments", []), list):
+        raise CalendarError("Calendar returned an invalid event")
+    return row
+
+
+class GoogleCalendarClient:
+    """Read-only Calendar v3 client that discovers Google Docs attached to matching events."""
+
+    def __init__(self, token_provider=env_token, transport=http_get):
+        self.token_provider = token_provider
+        self.transport = transport
+
+    def get(self, path, params, limit):
+        headers = {"Authorization": f"Bearer {self.token_provider()}", "Accept": "application/json"}
+        try:
+            return self.transport(f"{CALENDAR_API}/{path}?{urlencode(params)}", headers, limit)
+        except HTTPStatusError as exc:
+            raise CalendarError(f"Calendar HTTP error {exc.status}") from None
+        except DriveError:
+            raise CalendarError("Calendar request failed") from None
+
+    def list_events(self, calendar_id, time_min, time_max):
+        """Every event instance starting in [time_min, time_max), read across all pages."""
+        if not isinstance(calendar_id, str) or not CALENDAR_ID_SHAPE.fullmatch(calendar_id):
+            raise CalendarError("Invalid Calendar ID")
+        params = {"singleEvents": "true", "orderBy": "startTime", "timeMin": calendar_time(time_min),
+                  "timeMax": calendar_time(time_max), "maxResults": 250, "fields": EVENT_FIELDS}
+        path = f"calendars/{quote(calendar_id, safe='')}/events"
+        events, seen, tokens = [], set(), set()
+        for _ in range(MAX_PAGES):
+            try:
+                page = json.loads(self.get(path, params, MAX_LIST_BYTES))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise CalendarError("Calendar returned an invalid event listing") from None
+            if not isinstance(page, dict) or not isinstance(page.get("items", []), list):
+                raise CalendarError("Calendar returned an invalid event listing")
+            for row in page.get("items", []):
+                event = calendar_event(row)
+                if event["id"] in seen:
+                    raise CalendarError("Calendar listing changed during pagination; retry")
+                seen.add(event["id"])
+                events.append(event)
+            token = page.get("nextPageToken")
+            if token is None:
+                return events
+            if not isinstance(token, str) or not token or token in tokens:
+                raise CalendarError("Calendar returned an invalid or repeated page token")
+            tokens.add(token)
+            params["pageToken"] = token
+        raise CalendarError(f"Calendar listing exceeded {MAX_PAGES} pages")
+
+    def attached_docs(self, calendar, now):
+        """Return (matched event count, attached Google Docs) for the lookback window ending at `now`.
+
+        Docs are deduplicated by file ID in event start order; each is `{"id", "title"}`.
+        """
+        events = self.list_events(calendar.calendar_id, now - timedelta(days=calendar.lookback_days), now)
+        matched, docs = 0, {}
+        for event in events:
+            if event.get("status") == "cancelled":
+                continue
+            if not calendar.matches(event.get("summary"), event.get("recurringEventId")):
+                continue
+            matched += 1
+            for attachment in event.get("attachments", []):
+                identifier = attachment_file_id(attachment)
+                if identifier is not None and identifier not in docs:
+                    title = attachment.get("title")
+                    docs[identifier] = {"id": identifier, "title": title if isinstance(title, str) else ""}
+        return matched, list(docs.values())
 
 
 def supported(item):
@@ -194,23 +434,45 @@ def normalize(data):
     return text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
 
 
-def empty_cursor(team, folder):
-    return {"schema_version": 1, "team": team, FOLDER_KEY: folder, "last_modified_time": None,
+def empty_cursor(team, folder, fingerprint=None):
+    """A fresh cursor; without `fingerprint` it is bound to a Drive-folder-only configuration."""
+    return {"schema_version": 1, "team": team, FOLDER_KEY: folder,
+            SOURCE_KEY: fingerprint or source_fingerprint(folder, None), "last_modified_time": None,
             "seen_ids_at_last_modified": [], "files": {}}
 
 
 FOLDER_MISMATCH = (f"{CURSOR} belongs to a different Google Drive folder than the configured one; "
                    "run fetch-transcripts --reset-cursor to start over for the configured folder")
+SOURCE_MISMATCH = (f"{CURSOR} belongs to a different transcript source (Drive folder or calendar filters) than "
+                   "the configured one; run fetch-transcripts --reset-cursor to start over for the configured "
+                   "source")
+
+
+def check_source(cursor, folder, fingerprint, folder_error=FolderMismatchError, source_error=SourceMismatchError):
+    """Raise unless the cursor was built for this Drive folder and source fingerprint."""
+    if cursor[FOLDER_KEY] != folder:
+        raise folder_error(FOLDER_MISMATCH)
+    if cursor[SOURCE_KEY] != fingerprint:
+        raise source_error(SOURCE_MISMATCH)
 
 
 def validate_cursor(cursor, team):
+    """Validate a cursor; a legacy cursor without a fingerprint is bound to its Drive folder alone."""
     if (not isinstance(cursor, dict) or type(cursor.get("schema_version")) is not int
             or cursor["schema_version"] != 1 or cursor.get("team") != team):
         raise DriveError(f"{CURSOR}: expected schema version 1 for team {team}")
-    if set(cursor) != set(empty_cursor(team, None)):
+    keys = set(empty_cursor(team, None))
+    if set(cursor) not in (keys, keys - {SOURCE_KEY}):
         raise DriveError(f"{CURSOR}: unexpected keys (run fetch-transcripts --reset-cursor to rebuild it)")
-    if not isinstance(cursor[FOLDER_KEY], str) or not DRIVE_FOLDER_SHAPE.fullmatch(cursor[FOLDER_KEY]):
+    folder = cursor[FOLDER_KEY]
+    legacy = SOURCE_KEY not in cursor
+    if (folder is None and legacy) or (folder is not None and (
+            not isinstance(folder, str) or not DRIVE_FOLDER_SHAPE.fullmatch(folder))):
         raise DriveError(f"{CURSOR}: invalid Drive folder")
+    if legacy:
+        cursor[SOURCE_KEY] = source_fingerprint(folder, None)
+    elif not isinstance(cursor[SOURCE_KEY], str) or not SHA256.fullmatch(cursor[SOURCE_KEY]):
+        raise DriveError(f"{CURSOR}: invalid source fingerprint")
     if cursor["last_modified_time"] is not None:
         drive_time(cursor["last_modified_time"])
     seen = cursor["seen_ids_at_last_modified"]
@@ -243,38 +505,72 @@ def summary(item, **extra):
             "modified_time": item["modified_time"]} | extra
 
 
-def fetch_transcripts(state, local, client, *, dry_run=False, reset_cursor=False):
-    """Incrementally mirror supported Drive transcripts into `transcripts/<file_id>.txt`.
+def fetch_transcripts(state, local, client, *, calendar_client=None, dry_run=False, reset_cursor=False, now=None):
+    """Incrementally mirror supported transcripts into `transcripts/<file_id>.txt`.
 
-    The cursor is bound to one folder. `reset_cursor` discards it, so files fetched from a
-    previous folder are no longer tracked and drift analysis ignores them. A real run holds the
-    team's exclusive lock from reading the cursor to writing it, so concurrent runs cannot
-    interleave transcripts and watermarks; a dry run writes nothing and takes no lock.
+    Sources are the configured Drive folder (watermarked by `modifiedTime`), Google Docs
+    attached to matching Calendar events (re-fetched when their `modifiedTime` advances), or
+    both; a file found by both is fetched once. The cursor is bound to the Drive folder and the
+    source fingerprint. `reset_cursor` discards it, so files fetched for a previous source are
+    no longer tracked and drift analysis ignores them. A real run holds the team's exclusive
+    lock from reading the cursor to writing it, so concurrent runs cannot interleave
+    transcripts and watermarks; a dry run writes nothing and takes no lock.
     """
+    options = {"calendar_client": calendar_client, "reset_cursor": reset_cursor, "now": now or datetime.now(UTC)}
     if dry_run:
-        return mirror(state, local, client, dry_run=True, reset_cursor=reset_cursor)
+        return mirror(state, local, client, dry_run=True, **options)
     with state.lock(LOCK):
-        return mirror(state, local, client, dry_run=False, reset_cursor=reset_cursor)
+        return mirror(state, local, client, dry_run=False, **options)
 
 
-def mirror(state, local, client, *, dry_run, reset_cursor):
+def calendar_items(local, client, calendar_client, listing, cursor, now, report):
+    """Calendar-attached docs not already in the Drive listing, plus those that need fetching."""
+    if local.calendar is None:
+        return [], []
+    if calendar_client is None:
+        raise CalendarError("A Calendar client is required for the calendar source")
+    events, docs = calendar_client.attached_docs(local.calendar, now)
+    listed = {item["id"] for item in listing}
+    docs = [doc for doc in docs if doc["id"] not in listed]
+    report["calendar_events"], report["calendar_docs"] = events, len(docs)
+    items, pending = [], []
+    for doc in docs:
+        try:
+            item = client.metadata(doc["id"])
+        except HTTPStatusError as exc:
+            if exc.status not in INACCESSIBLE_STATUSES:
+                raise
+            report["skipped"].append({"id": doc["id"], "name": doc["title"], "mime_type": GOOGLE_DOC,
+                                      "modified_time": None, "reason": "not accessible"})
+            continue
+        items.append(item)
+        known = cursor["files"].get(item["id"])
+        if known is None or drive_time(item["modified_time"]) > drive_time(known["modified_time"]):
+            pending.append(item)
+    return items, pending
+
+
+def mirror(state, local, client, *, calendar_client, dry_run, reset_cursor, now):
     team = local.team
-    folder = local.require_drive_folder()
+    local.require_transcript_source()
+    folder, fingerprint = local.drive_folder, local.source_fingerprint
     cursor = None if reset_cursor else read_cursor(state, team)
     if cursor is None:
-        cursor = empty_cursor(team, folder)
-    elif cursor[FOLDER_KEY] != folder:
-        raise FolderMismatchError(FOLDER_MISMATCH)
+        cursor = empty_cursor(team, folder, fingerprint)
+    else:
+        check_source(cursor, folder, fingerprint)
     since = cursor["last_modified_time"]
     watermark = drive_time(since) if since else None
     seen = set(cursor["seen_ids_at_last_modified"])
-    listing = client.list_folder(folder, since)
+    listing = client.list_folder(folder, since) if folder is not None else []
     pending = [item for item in listing
                if watermark is None or drive_time(item["modified_time"]) > watermark
                or (drive_time(item["modified_time"]) == watermark and item["id"] not in seen)]
-    report = {"team": team, "dry_run": dry_run, "listed": len(listing),
-              "already_processed": len(listing) - len(pending),
-              "fetched": [], "would_fetch": [], "skipped": []}
+    report = {"team": team, "dry_run": dry_run, "fetched": [], "would_fetch": [], "skipped": []}
+    attached, attached_pending = calendar_items(local, client, calendar_client, listing, cursor, now, report)
+    listed = len(listing) + len(attached)
+    report |= {"listed": listed, "already_processed": listed - len(pending) - len(attached_pending)}
+    docs_api = local.calendar is not None and local.calendar.docs_api
 
     def advance(item):
         nonlocal since, watermark
@@ -284,34 +580,42 @@ def mirror(state, local, client, *, dry_run, reset_cursor):
             seen.clear()
         seen.add(item["id"])
 
+    def process(item):
+        if not supported(item):
+            report["skipped"].append(summary(item, reason="unsupported file type"))
+        elif item["size"] is not None and item["size"] > MAX_BYTES:
+            report["skipped"].append(summary(item, reason=f"exceeds {MAX_BYTES} bytes"))
+        elif dry_run:
+            report["would_fetch"].append(summary(item))
+        else:
+            try:
+                text = normalize(client.download(item, docs_api=docs_api))
+            except TooLargeError:
+                report["skipped"].append(summary(item, reason=f"exceeds {MAX_BYTES} bytes"))
+            except UnicodeError:
+                report["skipped"].append(summary(item, reason="not UTF-8 text"))
+            else:
+                saved = f"{TRANSCRIPTS}/{item['id']}.txt"
+                state.write_bytes(saved, text)
+                entry = {"name": item["name"], "mime_type": item["mime_type"],
+                         "modified_time": item["modified_time"],
+                         "sha256": hashlib.sha256(text).hexdigest(), "saved_file": saved,
+                         "byte_size": len(text)}
+                cursor["files"][item["id"]] = entry
+                report["fetched"].append(summary(item, sha256=entry["sha256"], byte_size=len(text)))
+                return True
+        return False
+
     changed = reset_cursor and not dry_run
     try:
         for item in pending:
-            if not supported(item):
-                report["skipped"].append(summary(item, reason="unsupported file type"))
-            elif item["size"] is not None and item["size"] > MAX_BYTES:
-                report["skipped"].append(summary(item, reason=f"exceeds {MAX_BYTES} bytes"))
-            elif dry_run:
-                report["would_fetch"].append(summary(item))
-            else:
-                try:
-                    text = normalize(client.download(item))
-                except TooLargeError:
-                    report["skipped"].append(summary(item, reason=f"exceeds {MAX_BYTES} bytes"))
-                except UnicodeError:
-                    report["skipped"].append(summary(item, reason="not UTF-8 text"))
-                else:
-                    saved = f"{TRANSCRIPTS}/{item['id']}.txt"
-                    state.write_bytes(saved, text)
-                    entry = {"name": item["name"], "mime_type": item["mime_type"],
-                             "modified_time": item["modified_time"],
-                             "sha256": hashlib.sha256(text).hexdigest(), "saved_file": saved,
-                             "byte_size": len(text)}
-                    cursor["files"][item["id"]] = entry
-                    report["fetched"].append(summary(item, sha256=entry["sha256"], byte_size=len(text)))
+            process(item)
             if not dry_run:
                 advance(item)
                 changed = True
+        for item in attached_pending:
+            # Attached docs are tracked per file, so they never move the Drive folder watermark.
+            changed = process(item) or changed
     finally:
         if changed:
             cursor["last_modified_time"] = since

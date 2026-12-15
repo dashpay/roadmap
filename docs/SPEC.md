@@ -14,7 +14,7 @@
    - MVP implements **only** `teams/platform`. Do not add Core or Mobile data/scripts in Layers A–C.
 2. **Strict Public-Repo Hygiene (Zero Runtime State, Transcripts, or Private IDs in Git):**
    - `dashpay/roadmap` is **PUBLIC**. It stores ONLY source code, public release configs, bot skills/prompts, tests, and documentation.
-   - **Never committed to git:** `roadmap-state.json`, `history/`, `summaries/`, `backups/`, `drive-cursor.json`, `transcripts/`, `drift-report.json`, `local.yml`, private Slack channel IDs (Stage 1/2 channels), Google Drive folder IDs, email addresses, `.sqlite*`, `.bak`, or credentials.
+   - **Never committed to git:** `roadmap-state.json`, `history/`, `summaries/`, `backups/`, `drive-cursor.json`, `transcripts/`, `drift-report.json`, `local.yml`, private Slack channel IDs (Stage 1/2 channels), Google Drive folder IDs, Google Calendar IDs, Google Docs links, email addresses, `.sqlite*`, `.bak`, or credentials.
    - All runtime state and private bindings live outside any git repository under `$DASH_ROADMAP_STATE_DIR/teams/<team>/` (default: `~/.dash-roadmap/teams/<team>/`, inside `DashPM`'s managed folder).
    - **Hard filesystem guard (`state_guard.py`):**
      - Validates `team` (`^[a-z0-9][a-z0-9-]{0,31}$`) and every relative filename/file-ID component (`^[A-Za-z0-9._-]+$`, rejecting `.` and `..`) before path resolution.
@@ -236,9 +236,15 @@ slack:
   stage: 1                           # 1=Ivan private, 2=Ivan+Balazs+Sam, 3=#platform-internal
   channel_id: "C..."                 # Private Stage 1 channel ID (never in git)
   mention_leads: ["U..."]            # Optional Slack user IDs for escalations
-drive:
+drive:                               # Optional when calendar is set
   folder_id: "..."                   # Google Drive transcript folder ID (never in git)
   account_hint: "..."                # Optional Workspace email hint
+calendar:                            # Optional when drive.folder_id is set
+  calendar_id: "primary"             # Or a group calendar ID (never in git)
+  title_patterns: ["..."]            # Case-insensitive substrings of event titles
+  recurring_event_ids: []            # Exact recurringEventId allowlist; one filter list must be non-empty
+  lookback_days: 30                  # 1..365
+  docs_api: false                    # Read every Google Docs tab through the Docs API
 ```
 
 ---
@@ -334,6 +340,12 @@ drive:
   - Reads `drive.folder_id` from `$DASH_ROADMAP_STATE_DIR/teams/<team>/local.yml`.
   - Validates every fetched Drive file ID (`^[A-Za-z0-9._-]+$`) before writing into `$DASH_ROADMAP_STATE_DIR/teams/<team>/transcripts/` via `state_guard.py` (no-follow atomic `dir_fd` write).
   - Tracks incremental `modifiedTime` + processed file IDs + SHA-256 content hashes in `drive-cursor.json`.
+- **Google Calendar attachment discovery (Google Meet with Gemini):**
+  - Gemini notes/transcripts are Google Docs owned by each organizer and attached to the Calendar event (`event.attachments[]`), so `fetch-transcripts` can use a `calendar` source instead of, or together with, the Drive folder.
+  - Lists `calendars/{calendarId}/events?singleEvents=true&orderBy=startTime` for the last `lookback_days` across every `nextPageToken` (repeated tokens, duplicate events, and truncated bodies abort the run), keeps events whose `recurringEventId` is allowlisted or whose title contains a `title_patterns` entry, and takes attached Google Docs by `fileId` or the document ID in `fileUrl` (validated like every Drive file ID).
+  - Reads each document's Drive metadata (`files/{fileId}?fields=id,name,mimeType,modifiedTime,size&supportsAllDrives=true`) and re-fetches it when `modifiedTime` advances; downloads use the Drive export with the same `Content-Length`, 10 MiB, and UTF-8 checks. Documents found in both sources are fetched once; documents the account cannot open (403/404) are skipped.
+  - Optional `docs_api: true` reads `documents/{fileId}?includeTabsContent=true` and walks `tabs[]`/`childTabs[]` to keep every tab (notes and transcript), falling back to the Drive export on 403/404 or an oversized response.
+  - `drive-cursor.json` and `drift-report.json` record a `source_fingerprint` (SHA-256 of the canonical folder ID, calendar ID, sorted case-folded title patterns, and sorted recurring event IDs). A mismatch aborts `fetch-transcripts` (`source_mismatch`) until `--reset-cursor`, and makes `drift` refuse and `digest --include-drift` omit findings from another source. Legacy cursors and reports without a fingerprint are bound to their Drive folder alone.
 - **Verified Evidence-Grounded Drift Analyzer (`roadmap-drift`):**
   - Produces `$DASH_ROADMAP_STATE_DIR/teams/<team>/drift-report.json` (`schema_version: 1`).
   - **Deterministic Citation Verifier (runs before rendering/posting):** Every finding (`on_plan | slipping | blocked | off_plan | scope_shift`) MUST contain a **non-empty** `citations[]` array of typed citations (`type: "snapshot"` or `type: "transcript"`), and EVERY citation MUST pass hard verification:

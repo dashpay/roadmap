@@ -215,3 +215,47 @@ def test_all_scan_modes_use_the_git_root_from_subdirectories(repo, monkeypatch):
     expected = [("root.txt", "email address")]
     monkeypatch.chdir(repo / "nested")
     assert scan("staged") == scan("tracked") == scan("pre-push", "../remote.git", refs) == expected
+
+
+CALENDAR_ENV = b"DASH_ROADMAP_CALENDAR_" + b"ID"
+
+
+def test_calendar_template_placeholders_are_clean():
+    template = (b"calendar:\n  calendar_id: \"REPLACE_WITH_CALENDAR_ID\"\n"
+                b"  title_patterns: [\"REPLACE_WITH_MEETING_TITLE\"]\n"
+                b"  recurring_event_ids: [\"REPLACE_WITH_RECURRING_EVENT_ID\"]\n")
+    assert list(content_violations("docs/DASHPM_SETUP.md", template)) == []
+    for value in (b"REPLACE_WITH_CALENDAR_ID", b"primary", b"${CALENDAR}"):
+        line = b"set -gx " + CALENDAR_ENV + b" " + value
+        assert list(content_violations("docs/DASHPM_SETUP.md", line)) == []
+
+
+@pytest.mark.parametrize("line", [
+    CALENDAR_ENV + b"=c_0123456789abcdef",
+    b"set -gx " + CALENDAR_ENV + b" team-calendar-private",
+    b'{"' + CALENDAR_ENV + b'": "team-calendar-private"}',
+    CALENDAR_ENV + b"=REPLACE_WITH_CALENDAR_ID_REAL",
+])
+def test_detects_calendar_id_environment_assignments(line):
+    assert "private binding environment variable" in list(content_violations("README.md", line))
+
+
+def test_group_calendar_ids_are_email_shaped_and_detected():
+    calendar_id = b"c_0123456789abcdef" + b"@" + b"group.calendar.google.com"
+    assert "email address" in list(content_violations("docs/DASHPM_SETUP.md", b"calendar_id: " + calendar_id))
+
+
+@pytest.mark.parametrize("path", [b"d/", b"u/0/d/"])
+def test_private_google_docs_links(path):
+    link = b"https://docs.google" + b".com/document/" + path + b"fixture_transcript_doc/edit"
+    assert list(content_violations("README.md", link)) == ["Drive folder binding"]
+    assert list(content_violations("README.md", b"https://docs.google" + b".com/document/d/<fileId>")) == []
+
+
+def test_this_repository_is_clean():
+    root = Path(__file__).resolve().parents[1]
+    tracked = git("-C", str(root), "ls-files", "-z").split("\0")
+    for path in tracked:
+        file = root / path
+        if path and file.is_file() and not file.is_symlink():
+            assert list(content_violations(path, file.read_bytes())) == [], path

@@ -1,5 +1,7 @@
 """Load private per-team bindings that never live in the public repository."""
 
+import hashlib
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -15,12 +17,64 @@ SLACK_CHANNEL_SHAPE = re.compile(r"[CGD][A-Z0-9]{8,20}", re.ASCII)
 SLACK_USER_SHAPE = re.compile(r"[UW][A-Z0-9]{8,20}", re.ASCII)
 # Template markers from the public setup guide; real IDs never contain these shapes.
 PLACEHOLDER = re.compile(r"(?i)replace[_-]?with[_-].*|.*\.\.\..*|<.*>|\$\{.*\}|placeholder|changeme")
+# "primary" or an address-shaped calendar ID (user calendars and group calendars).
+CALENDAR_ID_SHAPE = re.compile(r"primary|[A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,8}",
+                               re.ASCII)
+RECURRING_EVENT_SHAPE = re.compile(r"[A-Za-z0-9_]{5,1024}", re.ASCII)
+MAX_TITLE_PATTERN = 200
+MAX_CALENDAR_FILTERS = 50
+DEFAULT_LOOKBACK_DAYS = 30
+MAX_LOOKBACK_DAYS = 365
 ENV_DRIVE = "DASH_ROADMAP_DRIVE_FOLDER_ID"
 ENV_SLACK = "DASH_ROADMAP_SLACK_CHANNEL_ID"
+ENV_CALENDAR = "DASH_ROADMAP_CALENDAR_ID"
+ENV_CALENDAR_TITLES = "DASH_ROADMAP_CALENDAR_TITLES"
+# Keys of the canonical transcript-source description that `source_fingerprint` hashes.
+FINGERPRINT_FOLDER = "drive_folder_id"
+FINGERPRINT_CALENDAR = "calendar_id"
+FINGERPRINT_TITLES = "title_patterns"
+FINGERPRINT_EVENTS = "recurring_event_ids"
 
 
 class LocalConfigError(ConfigError):
     """The private local binding file or override is missing or invalid."""
+
+
+@dataclass(frozen=True)
+class CalendarConfig:
+    """Google Calendar events whose attached Google Docs are meeting transcripts.
+
+    An event matches when its `recurringEventId` is listed or its summary contains any
+    title pattern (case-insensitive). Title patterns are stored case-folded.
+    """
+
+    calendar_id: str = "primary"
+    title_patterns: tuple[str, ...] = ()
+    recurring_event_ids: tuple[str, ...] = ()
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS
+    docs_api: bool = False
+
+    def matches(self, summary, recurring_event_id):
+        if recurring_event_id is not None and recurring_event_id in self.recurring_event_ids:
+            return True
+        folded = summary.casefold() if isinstance(summary, str) else ""
+        return any(pattern.casefold() in folded for pattern in self.title_patterns)
+
+
+def source_fingerprint(drive_folder, calendar):
+    """SHA-256 of the canonical transcript-source configuration.
+
+    Cursors and drift reports record it so transcripts and findings from one source
+    configuration are never presented as evidence for another.
+    """
+    canonical = {
+        FINGERPRINT_FOLDER: drive_folder,
+        FINGERPRINT_CALENDAR: calendar.calendar_id if calendar else None,
+        FINGERPRINT_TITLES: sorted({pattern.casefold() for pattern in calendar.title_patterns}) if calendar else [],
+        FINGERPRINT_EVENTS: sorted(set(calendar.recurring_event_ids)) if calendar else [],
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -31,6 +85,19 @@ class LocalConfig:
     mention_leads: list[str] = field(default_factory=list)
     drive_folder: str | None = None
     account_hint: str | None = None
+    calendar: CalendarConfig | None = None
+
+    @property
+    def source_fingerprint(self):
+        return source_fingerprint(self.drive_folder, self.calendar)
+
+    def require_transcript_source(self):
+        if self.drive_folder is None and self.calendar is None:
+            raise LocalConfigError(
+                f"No transcript source configured for team {self.team}: set drive.folder_id or a calendar "
+                f"block in $DASH_ROADMAP_STATE_DIR/teams/{self.team}/{LOCAL_FILE}, or export {ENV_DRIVE} "
+                f"or {ENV_CALENDAR} with {ENV_CALENDAR_TITLES}"
+            )
 
     def require_drive_folder(self):
         if self.drive_folder is None:
@@ -59,6 +126,51 @@ def checked_id(value, pattern, label, source):
     return value
 
 
+def title_pattern(value, source):
+    if not isinstance(value, str) or PLACEHOLDER.fullmatch(value.strip()):
+        raise LocalConfigError(
+            f"calendar title pattern in {source} is a placeholder or not a string; replace it with a meeting title"
+        )
+    pattern = value.strip()
+    if not pattern or len(pattern) > MAX_TITLE_PATTERN or not pattern.isprintable():
+        raise LocalConfigError(f"calendar title pattern in {source} must be 1 to {MAX_TITLE_PATTERN} "
+                               "printable characters")
+    return pattern.casefold()
+
+
+def filters(values, label, source, check):
+    if not isinstance(values, list):
+        raise LocalConfigError(f"{label} in {source} must be a list")
+    if len(values) > MAX_CALENDAR_FILTERS:
+        raise LocalConfigError(f"{label} in {source} has more than {MAX_CALENDAR_FILTERS} entries")
+    return tuple(dict.fromkeys(check(value) for value in values))
+
+
+def parse_calendar(calendar):
+    mapping(calendar, "calendar", (), ("calendar_id", "title_patterns", "recurring_event_ids", "lookback_days",
+                                       "docs_api"))
+    values = {}
+    if calendar.get("calendar_id") is not None:
+        values["calendar_id"] = checked_id(calendar["calendar_id"], CALENDAR_ID_SHAPE, "calendar.calendar_id",
+                                           LOCAL_FILE)
+    values["title_patterns"] = filters(calendar.get("title_patterns") or [], "calendar.title_patterns",
+                                       LOCAL_FILE, lambda value: title_pattern(value, LOCAL_FILE))
+    values["recurring_event_ids"] = filters(
+        calendar.get("recurring_event_ids") or [], "calendar.recurring_event_ids", LOCAL_FILE,
+        lambda value: checked_id(value, RECURRING_EVENT_SHAPE, "calendar.recurring_event_ids", LOCAL_FILE))
+    if calendar.get("lookback_days") is not None:
+        days = calendar["lookback_days"]
+        if type(days) is not int or not 1 <= days <= MAX_LOOKBACK_DAYS:
+            raise LocalConfigError(f"{LOCAL_FILE}: calendar.lookback_days must be an integer from 1 to "
+                                   f"{MAX_LOOKBACK_DAYS}")
+        values["lookback_days"] = days
+    if calendar.get("docs_api") is not None:
+        if type(calendar["docs_api"]) is not bool:
+            raise LocalConfigError(f"{LOCAL_FILE}: calendar.docs_api must be true or false")
+        values["docs_api"] = calendar["docs_api"]
+    return values
+
+
 def yaml_error(exc):
     """Describe a parse failure by class and line only; YAML messages quote private file content."""
     if isinstance(exc, ConfigError):
@@ -85,7 +197,7 @@ def parse(text, team):
         data = yaml.load(text, Loader=UniqueLoader)
     except (yaml.YAMLError, ConfigError) as exc:
         raise LocalConfigError(yaml_error(exc)) from None
-    mapping(data, "the document", ("schema_version", "team"), ("slack", "drive"))
+    mapping(data, "the document", ("schema_version", "team"), ("slack", "drive", "calendar"))
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise LocalConfigError(f"{LOCAL_FILE}: expected schema_version 1")
     if data["team"] != team:
@@ -117,7 +229,31 @@ def parse(text, team):
                 values["account_hint"] = string(drive["account_hint"])
             except ConfigError as exc:
                 raise LocalConfigError(f"{LOCAL_FILE}: drive.account_hint must be a nonempty string") from exc
+    calendar = data.get("calendar")
+    if calendar is not None:
+        values["calendar"] = parse_calendar(calendar)
     return values
+
+
+def calendar_config(values, environ):
+    """Merge the `calendar` block with environment overrides; None when no calendar is configured."""
+    calendar = values.pop("calendar", None)
+    if environ.get(ENV_CALENDAR) or environ.get(ENV_CALENDAR_TITLES):
+        calendar = dict(calendar or {})
+    if calendar is None:
+        return None
+    if environ.get(ENV_CALENDAR):
+        calendar["calendar_id"] = checked_id(environ[ENV_CALENDAR], CALENDAR_ID_SHAPE, "Calendar ID", ENV_CALENDAR)
+    if environ.get(ENV_CALENDAR_TITLES):
+        titles = [title for title in environ[ENV_CALENDAR_TITLES].split(",") if title.strip()]
+        calendar["title_patterns"] = filters(titles, "Calendar title patterns", ENV_CALENDAR_TITLES,
+                                             lambda value: title_pattern(value, ENV_CALENDAR_TITLES))
+    if not calendar.get("title_patterns") and not calendar.get("recurring_event_ids"):
+        raise LocalConfigError(
+            f"The calendar source needs at least one calendar.title_patterns or calendar.recurring_event_ids "
+            f"entry in {LOCAL_FILE} (or {ENV_CALENDAR_TITLES}); otherwise every event would match"
+        )
+    return CalendarConfig(**calendar)
 
 
 def load_local(state, *, environ=None):
@@ -137,4 +273,5 @@ def load_local(state, *, environ=None):
         values["drive_folder"] = checked_id(environ[ENV_DRIVE], DRIVE_FOLDER_SHAPE, "Drive folder ID", ENV_DRIVE)
     if environ.get(ENV_SLACK):
         values["slack_channel"] = checked_id(environ[ENV_SLACK], SLACK_CHANNEL_SHAPE, "Slack channel ID", ENV_SLACK)
+    values["calendar"] = calendar_config(values, environ)
     return LocalConfig(team, **values)
