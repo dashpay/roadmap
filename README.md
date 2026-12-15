@@ -36,6 +36,38 @@ incomplete GitHub reads, missing PRs, or stale PR Hygiene feeds. `digest`
 renders Slack text, Markdown, or a Slack-ready JSON payload (`--format json`)
 from the saved snapshot.
 
+## Developer roadmap and tracking
+
+```sh
+uv run dash-roadmap show --team platform --refresh
+uv run dash-roadmap show --team platform --release 5.2 --mine --format json
+uv run dash-roadmap show --team platform --epic 5.2/pq-identity-keys
+uv run dash-roadmap link-pr --team platform --pr 123 --epic 5.2/pq-identity-keys --priority high --assign @me
+uv run dash-roadmap move --team platform --epic 5.2/pq-identity-keys --status 'In Progress' --health 'On Track'
+```
+
+From another checkout, run `uv run --project "$DASH_ROADMAP_HOME" dash-roadmap`
+with the same arguments and point `DASH_ROADMAP_HOME` at a `dashpay/roadmap`
+checkout. `show` reads the local snapshot and prints plain text by default.
+`--refresh` runs a read-only GitHub sync and writes a new local snapshot.
+It exits `3` if that sync produces a partial snapshot and still displays the
+available data. `--owner LOGIN` and `--mine` select owned epics and linked PRs
+by author or recorded review participation. Owner queues and slot counts come
+from PR Hygiene. Unmapped PRs are listed at team scope and can be filtered by
+author.
+
+`link-pr` and `move` print JSON plans by default. After reviewing the plan,
+repeat the command with `--apply` to write the changes. Write access to the
+target repositories is required, and Project field updates also require the
+GitHub `project` scope. Both commands accept `--assign LOGIN` or `--assign @me`
+to add an assignee. `link-pr` accepts `--repo OWNER/REPO` for a tracked sibling
+repository. It sets release milestones on PRs in the team's primary repository
+and uses a qualified epic issue reference for sibling PRs when the issue is
+known. `move` also accepts `--issue NUMBER` for an issue already on the
+configured Project. It accepts live Status and Health option names regardless
+of case. `--bot-safe` refuses all three developer commands with exit `2` and
+the `bot_safe_command_refused` code on stdout.
+
 ## Applying reviewed changes
 
 With appropriate GitHub permissions, `bootstrap --apply` applies field,

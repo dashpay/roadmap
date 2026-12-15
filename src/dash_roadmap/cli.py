@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .bootstrap import bootstrap
 from .config import ConfigError, load_team
+from .dev_workflow import COMMANDS, add_arguments, link_pr, load_snapshot, move, show
 from .digest import render, summary
 from .drift import (
     DataOnlyLLM,
@@ -79,20 +80,21 @@ def parser(bot_safe=False):
     command = (BotSafeParser if bot_safe else argparse.ArgumentParser)(prog="dash-roadmap")
     commands = command.add_subparsers(dest="command", required=True)
     options = {}
-    for name, help_ in {
+    for name, help_ in ({
         "bootstrap": "Plan canonical Project fields, milestones, and epics",
         "sync": "Write a roadmap snapshot from GitHub and PR Hygiene",
         "digest": "Render a local snapshot",
         "fetch-transcripts": "Mirror new meeting transcripts from the private Google Drive folder "
                              "and Google Docs attached to matching Calendar events",
         "drift": "Verify evidence-grounded drift findings against the local snapshot",
-    }.items():
+    } | COMMANDS).items():
         sub = commands.add_parser(name, help=help_)
         sub.add_argument("--team", required=True)
         sub.add_argument("--state-dir", default=os.environ.get("DASH_ROADMAP_STATE_DIR", "~/.dash-roadmap"))
         sub.add_argument("--bot-safe", action="store_true",
                          help="Print only fixed status/error codes and integer counts; keep stderr empty")
         options[name] = sub
+    add_arguments(options)
     for name in ("bootstrap", "sync"):
         options[name].add_argument("--apply", action="store_true", help="Enable the requested GitHub mutations")
     options["bootstrap"].add_argument("--archive-plan", help="Reviewed JSON plan inside the team state directory")
@@ -134,16 +136,6 @@ def config_root():
     return Path(top)
 
 
-def load_snapshot(state, team, config):
-    snapshot = state.read_json("roadmap-state.json")
-    if (not isinstance(snapshot, dict) or type(snapshot.get("schema_version")) is not int
-            or snapshot["schema_version"] != 1 or snapshot.get("team") != team):
-        raise ValueError("Expected a version 1 snapshot for the selected team")
-    if snapshot.get("project_url") != config.project_url:
-        raise ValueError("Snapshot Project does not match the configured team")
-    return snapshot
-
-
 def output(result):
     print(result if isinstance(result, str) else json.dumps(result, ensure_ascii=True, indent=2))
 
@@ -169,7 +161,11 @@ def sync_summary(result):
 
 def main(argv=None):
     raw = sys.argv[1:] if argv is None else list(argv)
-    command = parser(bot_safe="--bot-safe" in raw)
+    bot_safe_requested = "--bot-safe" in raw
+    if bot_safe_requested and next((arg for arg in raw if arg != "--bot-safe"), None) in COMMANDS:
+        output({"ok": False, "error_code": "bot_safe_command_refused"})
+        return 2
+    command = parser(bot_safe=bot_safe_requested)
     try:
         args = command.parse_args(raw)
     except InvalidArgumentsError:
@@ -204,7 +200,10 @@ def main(argv=None):
 
         state = StateGuard(args.state_dir, args.team)
         state.validate()
-        config = load_team(args.team, config_root())
+        # The developer skill invokes this CLI with uv --project from another repository.
+        source_root = Path(__file__).resolve().parents[2]
+        root = source_root if args.command in COMMANDS and (source_root / "teams").is_dir() else config_root()
+        config = load_team(args.team, root)
         if args.command == "bootstrap":
             if args.archive_plan and not args.apply:
                 command.error("--archive-plan requires --apply")
@@ -220,6 +219,15 @@ def main(argv=None):
             counts = sync_summary(result)
             emit(counts if bot_safe else result)
             return EXIT_PARTIAL if counts["status"] == "partial" else 0
+        elif args.command == "show":
+            client = GitHubClient()
+            status = sync_summary(sync(config, state, client))["status"] if args.refresh else None
+            output(show(config, state, client, args))
+            return EXIT_PARTIAL if status == "partial" else 0
+        elif args.command == "link-pr":
+            output(link_pr(config, state, GitHubClient(allow_writes=args.apply), args))
+        elif args.command == "move":
+            output(move(config, GitHubClient(allow_writes=args.apply), args))
         elif args.command == "fetch-transcripts":
             local = load_local(state)
             calendar = GoogleCalendarClient() if local.calendar is not None else None
