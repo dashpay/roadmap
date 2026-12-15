@@ -64,6 +64,8 @@ uv run dash-roadmap fetch-transcripts --team platform
 uv run dash-roadmap drift --team platform
 uv run dash-roadmap drift --team platform --input-report candidate.json --dry-run
 uv run dash-roadmap digest --team platform --include-drift
+uv run dash-roadmap digest --team platform --include-drift --summary-only
+uv run dash-roadmap digest --team platform --include-drift --post-slack
 ```
 
 `fetch-transcripts` reads Google Docs and text or subtitle files (`.txt`,
@@ -74,7 +76,12 @@ uv run dash-roadmap digest --team platform --include-drift
 or verifies a candidate report with `--input-report`, and keeps only findings
 whose citations match the snapshot or a hashed transcript exactly. `digest
 --include-drift` re-verifies stored findings and warns when the report is
-stale or had rejected findings.
+stale or had rejected findings. `--summary-only` prints only a status code and
+integer counts, and `--post-slack` posts the Slack digest to
+`slack.channel_id` with `DASH_ROADMAP_SLACK_BOT_TOKEN` and prints only the
+delivery status, so an agent never reads untrusted text. `fetch-transcripts`
+and `drift` print counts only; `fetch-transcripts --reset-cursor` starts over
+after the Drive folder changes.
 
 ## Runtime data
 

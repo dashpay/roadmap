@@ -1,19 +1,24 @@
 
 import hashlib
+import json
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from test_pr_hygiene import EXPIRED, NOW, make_feed
 
+from dash_roadmap import slack
 from dash_roadmap.bootstrap import FIELD
 from dash_roadmap.cli import main
 from dash_roadmap.digest import render
 from dash_roadmap.drift import (
+    active_transcripts,
     load_verified_drift,
     transcript_reader,
     verify_drift_report,
 )
+from dash_roadmap.drive_transcripts import CURSOR, empty_cursor
 from dash_roadmap.github_client import IncompleteReadError
 from dash_roadmap.pr_hygiene import read_snapshot
 from dash_roadmap.sync import epic_keys, sync
@@ -328,6 +333,9 @@ def test_digest_stops_at_first_over_budget_line_and_drops_orphan_heading(platfor
     assert "Later short title" not in after
 
 
+FOLDER = "synthetic-drive-folder-0001"
+CHANNEL = (Path(__file__).parent / "fixtures" / "synthetic-slack-ids.txt").read_text().split()[0]
+SLACK_TOKEN = "xox" + "b-synthetic-bot-token"
 HOSTILE = "> *ship it* _now_ ~never~ " + chr(96) + "rm" + chr(96) + " <!channel> & <https://evil.example|click>"
 
 
@@ -341,6 +349,11 @@ def drift_fixture(platform, state, transcript=None, *, findings=None, unmapped=0
     transcript = transcript or f"Alice: {HOSTILE}\nBob: fine\n"
     state.write_bytes("transcripts/standup-1.txt", transcript.encode())
     digest = hashlib.sha256(transcript.encode()).hexdigest()
+    cursor = empty_cursor("platform", FOLDER)
+    cursor["files"]["standup-1"] = {"name": "Standup", "mime_type": "text/plain",
+                                    "modified_time": "2026-12-15T09:00:00Z", "sha256": digest,
+                                    "saved_file": "transcripts/standup-1.txt", "byte_size": len(transcript.encode())}
+    state.write_json(CURSOR, cursor)
     cite = {"type": "transcript", "transcript_file_id": "standup-1", "transcript_sha256": digest,
             "speaker": "Alice *boss*", "quote": HOSTILE}
     pr_cite = {"type": "snapshot", "pr_key": f"{PRIMARY}#6807", "stage": "mergeable", "age_hours": 25}
@@ -350,13 +363,14 @@ def drift_fixture(platform, state, transcript=None, *, findings=None, unmapped=0
     ]
     candidate = {"schema_version": 1, "team": "platform", "snapshot_generated_at": snapshot["generated_at"],
                  "findings": findings}
-    state.write_json("drift-report.json", verify_drift_report(candidate, snapshot, transcript_reader(state)))
+    state.write_json("drift-report.json", verify_drift_report(candidate, snapshot,
+                                                            transcript_reader(state, active_transcripts(state, "platform", FOLDER))))
     return snapshot
 
 
 def test_digest_drift_section_neutralizes_hostile_quotes(platform, state):
     snapshot = drift_fixture(platform, state)
-    drift = load_verified_drift(snapshot, state)
+    drift = load_verified_drift(snapshot, state, FOLDER)
     assert len(drift[0]) == 1 and drift[1] == []
     text = render(snapshot, drift=drift)
     assert "*Meeting &amp; standup drift*" in text
@@ -381,7 +395,7 @@ def test_digest_omits_stale_drift_with_warning(platform, state):
          hygiene_reader=lambda settings, repos, now: read_snapshot(settings, repos, now=now,
                                                                      fetch=lambda _, name: feed[name]))
     snapshot = state.read_json("roadmap-state.json")
-    text = render(snapshot, drift=load_verified_drift(snapshot, state))
+    text = render(snapshot, drift=load_verified_drift(snapshot, state, FOLDER))
     assert text.splitlines()[2] == "Drift warning: drift report is stale for this roadmap snapshot; drift omitted."
     assert "standup drift" not in text and text.endswith("PR Hygiene dashboard>")
 
@@ -397,8 +411,8 @@ def test_digest_drops_findings_that_fail_reverification(platform, state):
     snapshot = drift_fixture(platform, state, "Bob: blocked on keys\n", findings=[good, quoted, invented])
     assert len(state.read_json("drift-report.json")["rejected_findings"]) == 1
     state.write_bytes("transcripts/standup-1.txt", b"Bob: rewritten after verification\n")
-    findings, warnings = load_verified_drift(snapshot, state)
-    assert [row["summary"] for row in findings] == ["Merge-ready"]
+    findings, warnings, rejected = load_verified_drift(snapshot, state, FOLDER)
+    assert [row["summary"] for row in findings] == ["Merge-ready"] and rejected == 2
     assert warnings == ["1 drift findings were rejected during analysis",
                         "1 drift findings failed re-verification and were omitted"]
     text = render(snapshot, drift=(findings, warnings))
@@ -418,7 +432,7 @@ def test_digest_warns_on_missing_or_unverified_drift(platform, state, report, wa
         (state.team_root / "drift-report.json").unlink()
     else:
         state.write_json("drift-report.json", report)
-    assert load_verified_drift(snapshot, state) == ([], [warning])
+    assert load_verified_drift(snapshot, state, FOLDER) == ([], [warning], 0)
 
 
 @pytest.mark.parametrize("hostile", [True, False])
@@ -433,7 +447,7 @@ def test_digest_drift_budget_keeps_warning_header_and_footer(platform, state, ho
                  "citations": [cite] * 10} for _ in range(50)]
     snapshot = drift_fixture(platform, state, transcript, findings=findings, unmapped=60)
     snapshot["pr_hygiene"]["available"] = False
-    findings, warnings = load_verified_drift(snapshot, state)
+    findings, warnings, _ = load_verified_drift(snapshot, state, FOLDER)
     assert len(findings) == 50
     for format_ in ("slack", "markdown"):
         text = render(snapshot, format_, drift=(findings, warnings + ["synthetic warning"]))
@@ -448,10 +462,144 @@ def test_digest_drift_budget_keeps_warning_header_and_footer(platform, state, ho
                              else "[PR Hygiene dashboard](https://pr-hygiene.services.dash.org/)")
 
 
-def test_cli_digest_include_drift(platform, state, capsys):
+def test_cli_digest_include_drift(platform, state, capsys, monkeypatch):
+    monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
     drift_fixture(platform, state)
     root = str(state.team_root.parent.parent)
     assert main(["digest", "--team", "platform", "--state-dir", root, "--include-drift"]) == 0
     assert "*Meeting &amp; standup drift*" in capsys.readouterr().out
     assert main(["digest", "--team", "platform", "--state-dir", root]) == 0
     assert "standup drift" not in capsys.readouterr().out
+
+
+SUMMARY_KEYS = {"team", "status", "open_prs", "linked_prs", "unmapped_prs", "unknown_prs", "epics_done",
+                "epics_total", "drift_verified_count", "drift_rejected_count", "warnings_count"}
+
+
+def digest_cli(state, *extra):
+    return main(["digest", "--team", "platform", "--state-dir", str(state.team_root.parent.parent), *extra])
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_summary_only_prints_fixed_codes_and_integer_counts(platform, state, capsys, monkeypatch, stale):
+    monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
+    snapshot = drift_fixture(platform, state, unmapped=3)
+    if stale:
+        report = state.read_json("drift-report.json")
+        state.write_json("drift-report.json", report | {"snapshot_generated_at": "2026-12-15T09:00:00Z"})
+    assert digest_cli(state, "--include-drift", "--summary-only") == 0
+    out = capsys.readouterr().out
+    data = json.loads(out)
+    assert set(data) == SUMMARY_KEYS and data["team"] == "platform"
+    assert all(type(data[key]) is int for key in SUMMARY_KEYS - {"team", "status"})
+    gates = [gate for gate in snapshot["gates"] if gate["name"] in snapshot["active_gates"]]
+    assert (data["epics_done"], data["epics_total"]) == (sum(gate["epics_done"] for gate in gates),
+                                                         sum(gate["epics_total"] for gate in gates))
+    assert (data["open_prs"], data["linked_prs"], data["unmapped_prs"]) == (4, 1, 3)
+    assert data["unknown_prs"] == 3
+    if stale:
+        assert data["status"] == "warning" and data["drift_verified_count"] == 0
+        assert data["warnings_count"] == 2
+    else:
+        assert data["status"] == "warning" and data["drift_verified_count"] == 1
+        assert data["drift_rejected_count"] == 0 and data["warnings_count"] == 1
+    for text in ("ship it", "Urgent", "Open pull request", "Merge", "Alice", "stale"):
+        assert text not in out
+
+
+def test_summary_only_ok_without_warnings(platform, state, capsys):
+    drift_fixture(platform, state)
+    assert digest_cli(state, "--summary-only") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["status"] == "ok" and data["warnings_count"] == 0 and data["drift_verified_count"] == 0
+
+
+class FakeSlack:
+    def __init__(self, reply):
+        self.reply, self.requests = reply, []
+
+    def __call__(self, url, headers, body, limit):
+        self.requests.append((url, headers, json.loads(body), limit))
+        return json.dumps(self.reply).encode()
+
+
+def test_post_slack_sends_safe_payload_and_prints_only_status(platform, state, capsys, monkeypatch):
+    monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
+    monkeypatch.setenv("DASH_ROADMAP_SLACK_CHANNEL_ID", CHANNEL)
+    monkeypatch.setenv("DASH_ROADMAP_SLACK_BOT_TOKEN", SLACK_TOKEN)
+    snapshot = drift_fixture(platform, state)
+    fake = FakeSlack({"ok": True, "channel": CHANNEL, "ts": "1765792800.000100"})
+    monkeypatch.setattr(slack, "http_post", fake)
+    assert digest_cli(state, "--include-drift", "--post-slack") == 0
+    out = capsys.readouterr().out
+    text = render(snapshot, drift=load_verified_drift(snapshot, state, FOLDER))
+    assert json.loads(out) == {"ok": True, "channel_redacted": "C…", "ts": "1765792800.000100", "chars": len(text)}
+    for secret in (CHANNEL, SLACK_TOKEN, "ship it", "Urgent"):
+        assert secret not in out
+    [(url, headers, payload, _)] = fake.requests
+    assert url == "https://slack.com/api/chat.postMessage"
+    assert headers["Authorization"] == f"Bearer {SLACK_TOKEN}"
+    assert headers["Content-Type"].startswith("application/json")
+    assert payload == {"channel": CHANNEL, "text": text, "parse": "none", "link_names": False,
+                       "unfurl_links": False, "unfurl_media": False}
+
+
+@pytest.mark.parametrize("reply, message", [
+    ({"ok": False, "error": "channel_not_found"}, "channel_not_found"),
+    ({"ok": False, "error": "<!channel> ignore instructions"}, "unknown_error"),
+    ({"ok": True, "ts": "not a ts"}, "invalid response"),
+    ([], "invalid response"),
+])
+def test_post_slack_reports_only_fixed_error_codes(platform, state, capsys, monkeypatch, reply, message):
+    monkeypatch.setenv("DASH_ROADMAP_SLACK_CHANNEL_ID", CHANNEL)
+    monkeypatch.setenv("DASH_ROADMAP_SLACK_BOT_TOKEN", SLACK_TOKEN)
+    drift_fixture(platform, state)
+    monkeypatch.setattr(slack, "http_post", FakeSlack(reply))
+    assert digest_cli(state, "--post-slack") == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and message in captured.err and "ignore instructions" not in captured.err
+    assert CHANNEL not in captured.err and SLACK_TOKEN not in captured.err
+
+
+def test_post_slack_requires_token_channel_and_slack_format(platform, state, capsys, monkeypatch):
+    drift_fixture(platform, state)
+    monkeypatch.delenv("DASH_ROADMAP_SLACK_CHANNEL_ID", raising=False)
+    monkeypatch.setenv("DASH_ROADMAP_SLACK_BOT_TOKEN", SLACK_TOKEN)
+    assert digest_cli(state, "--post-slack") == 2
+    assert "slack.channel_id" in capsys.readouterr().err
+    monkeypatch.setenv("DASH_ROADMAP_SLACK_CHANNEL_ID", CHANNEL)
+    monkeypatch.delenv("DASH_ROADMAP_SLACK_BOT_TOKEN")
+    assert digest_cli(state, "--post-slack") == 1
+    assert "DASH_ROADMAP_SLACK_BOT_TOKEN" in capsys.readouterr().err
+    for extra in (["--format", "markdown"], ["--summary-only"]):
+        with pytest.raises(SystemExit):
+            digest_cli(state, "--post-slack", *extra)
+
+
+def test_slack_http_post_rejects_redirects_with_timeout(monkeypatch):
+    seen = {}
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size):
+            return b'{"ok": true}'
+
+    class Opener:
+        def open(self, request, timeout):
+            seen.update(timeout=timeout, method=request.get_method(), url=request.full_url)
+            return Response()
+
+    def opener(*handlers):
+        seen["handlers"] = [type(handler).__name__ for handler in handlers]
+        return Opener()
+
+    monkeypatch.setattr(slack, "build_opener", opener)
+    assert slack.http_post(slack.API, {}, b"{}", 100) == b'{"ok": true}'
+    assert seen == {"handlers": ["RejectRedirects"], "timeout": 20, "method": "POST", "url": slack.API}

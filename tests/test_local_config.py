@@ -124,3 +124,25 @@ def test_cli_reports_placeholder_before_network(state, monkeypatch, capsys):
     root = state.team_root.parent.parent
     assert main(["fetch-transcripts", "--team", "platform", "--state-dir", str(root)]) == 2
     assert "placeholder" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raw", [
+    'schema_version: 1\nteam: platform\ndrive: {account_hint: "SECRETVALUE\n',
+    "schema_version: 1\nteam: platform\nSECRETVALUE: 1\n",
+    "schema_version: 1\nteam: platform\nslack:\n  SECRETVALUE: 1\n",
+    "schema_version: 1\nteam: platform\nSECRETVALUE: 1\nSECRETVALUE: 2\n",
+    "schema_version: 1\nteam: platform\n- SECRETVALUE\n",
+    "schema_version: 1\nteam: SECRETVALUE\n",
+])
+def test_errors_never_echo_private_local_content(state, raw):
+    state.write_bytes("local.yml", raw.encode())
+    with pytest.raises(LocalConfigError) as raised:
+        load_local(state, environ={})
+    message = str(raised.value)
+    assert "SECRETVALUE" not in message and "local.yml" in message
+
+
+def test_yaml_errors_name_only_class_and_line(state):
+    state.write_bytes("local.yml", b'schema_version: 1\nteam: platform\ndrive: {account_hint: "SECRETVALUE\n')
+    with pytest.raises(LocalConfigError, match=r"^local.yml: invalid YAML \(\w+ at line \d+\)$"):
+        load_local(state, environ={})

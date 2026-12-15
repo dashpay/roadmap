@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 import yaml
 
-from .config import ConfigError, UniqueLoader, object_keys, string
+from .config import ConfigError, UniqueLoader, string
 
 LOCAL_FILE = "local.yml"
 MAX_BYTES = 64 * 1024
@@ -59,15 +59,33 @@ def checked_id(value, pattern, label, source):
     return value
 
 
+def yaml_error(exc):
+    """Describe a parse failure by class and line only; YAML messages quote private file content."""
+    if isinstance(exc, ConfigError):
+        return f"{LOCAL_FILE}: invalid YAML (duplicate or non-string mapping key)"
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    where = f" at line {mark.line + 1}" if mark is not None else ""
+    return f"{LOCAL_FILE}: invalid YAML ({type(exc).__name__}{where})"
+
+
+def mapping(value, label, required, optional):
+    """Check mapping keys, naming only expected keys so unexpected private text is never echoed."""
+    if not isinstance(value, dict):
+        raise LocalConfigError(f"{LOCAL_FILE}: {label} must be a mapping")
+    missing = sorted(set(required) - value.keys())
+    unexpected = len(value.keys() - set(required) - set(optional))
+    if missing or unexpected:
+        raise LocalConfigError(f"{LOCAL_FILE}: {label} is missing {missing} or has {unexpected} unexpected keys; "
+                               f"allowed keys are {sorted({*required, *optional})}")
+    return value
+
+
 def parse(text, team):
     try:
         data = yaml.load(text, Loader=UniqueLoader)
     except (yaml.YAMLError, ConfigError) as exc:
-        raise LocalConfigError(f"{LOCAL_FILE}: invalid YAML ({exc})") from exc
-    try:
-        object_keys(data, "schema_version team", ("slack", "drive"))
-    except ConfigError as exc:
-        raise LocalConfigError(f"{LOCAL_FILE}: {exc}") from exc
+        raise LocalConfigError(yaml_error(exc)) from None
+    mapping(data, "the document", ("schema_version", "team"), ("slack", "drive"))
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise LocalConfigError(f"{LOCAL_FILE}: expected schema_version 1")
     if data["team"] != team:
@@ -75,10 +93,7 @@ def parse(text, team):
     values = {}
     slack = data.get("slack")
     if slack is not None:
-        try:
-            object_keys(slack, "", ("stage", "channel_id", "mention_leads"))
-        except ConfigError as exc:
-            raise LocalConfigError(f"{LOCAL_FILE} slack: {exc}") from exc
+        mapping(slack, "slack", (), ("stage", "channel_id", "mention_leads"))
         if slack.get("stage") is not None:
             if type(slack["stage"]) is not int or slack["stage"] not in {1, 2, 3}:
                 raise LocalConfigError(f"{LOCAL_FILE}: slack.stage must be 1, 2, or 3")
@@ -93,10 +108,7 @@ def parse(text, team):
                                    for lead in leads]
     drive = data.get("drive")
     if drive is not None:
-        try:
-            object_keys(drive, "", ("folder_id", "account_hint"))
-        except ConfigError as exc:
-            raise LocalConfigError(f"{LOCAL_FILE} drive: {exc}") from exc
+        mapping(drive, "drive", (), ("folder_id", "account_hint"))
         if drive.get("folder_id") is not None:
             values["drive_folder"] = checked_id(drive["folder_id"], DRIVE_FOLDER_SHAPE,
                                                    "drive.folder_id", LOCAL_FILE)
@@ -119,8 +131,8 @@ def load_local(state, *, environ=None):
     else:
         try:
             values = parse(raw.decode("utf-8"), team)
-        except UnicodeDecodeError as exc:
-            raise LocalConfigError(f"{LOCAL_FILE}: expected UTF-8 text") from exc
+        except UnicodeDecodeError:
+            raise LocalConfigError(f"{LOCAL_FILE}: expected UTF-8 text") from None
     if environ.get(ENV_DRIVE):
         values["drive_folder"] = checked_id(environ[ENV_DRIVE], DRIVE_FOLDER_SHAPE, "Drive folder ID", ENV_DRIVE)
     if environ.get(ENV_SLACK):

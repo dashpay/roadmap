@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+from http.client import HTTPException, IncompleteRead
 from pathlib import PurePosixPath
 from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
@@ -26,6 +27,8 @@ TEXT_TYPES = {"text/plain", "text/markdown", "text/x-markdown", "text/vtt", "app
 EXTENSIONS = {".vtt", ".srt", ".txt", ".md"}
 FILE_ID = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
 SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
+# Cursor key that binds the watermark to one Drive folder.
+FOLDER_KEY = "folder_id"
 LIST_FIELDS = "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size)"
 
 
@@ -46,14 +49,34 @@ def env_token(environ=None):
     return token
 
 
+def declared_length(headers):
+    raw = headers.get("Content-Length")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9]{1,19}", raw):
+        raise DriveError("Drive response has an invalid Content-Length")
+    return int(raw)
+
+
 def http_get(url, headers, limit):
+    """GET at most `limit` bytes; a body shorter or longer than its Content-Length is an error."""
     request = Request(url, headers=headers)
     with build_opener(RejectRedirects()).open(request, timeout=TIMEOUT) as response:
         if response.status != 200:
             raise DriveError(f"Unexpected Drive HTTP status: {response.status}")
-        data = response.read(limit + 1)
+        length = declared_length(response.headers)
+        if length is not None and length > limit:
+            raise TooLargeError(f"Drive response exceeds {limit} bytes")
+        try:
+            data = response.read(limit + 1)
+        except IncompleteRead as exc:
+            raise DriveError("Drive download truncated before the end of the response") from exc
+        except HTTPException as exc:
+            raise DriveError("Drive response could not be read completely") from exc
     if len(data) > limit:
         raise TooLargeError(f"Drive response exceeds {limit} bytes")
+    if length is not None and len(data) != length:
+        raise DriveError(f"Drive download truncated: received {len(data)} bytes but Content-Length is {length}")
     return data
 
 
@@ -154,17 +177,23 @@ def normalize(data):
     return text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
 
 
-def empty_cursor(team):
-    return {"schema_version": 1, "team": team, "last_modified_time": None,
+def empty_cursor(team, folder):
+    return {"schema_version": 1, "team": team, FOLDER_KEY: folder, "last_modified_time": None,
             "seen_ids_at_last_modified": [], "files": {}}
+
+
+FOLDER_MISMATCH = (f"{CURSOR} belongs to a different Google Drive folder than the configured one; "
+                   "run fetch-transcripts --reset-cursor to start over for the configured folder")
 
 
 def validate_cursor(cursor, team):
     if (not isinstance(cursor, dict) or type(cursor.get("schema_version")) is not int
             or cursor["schema_version"] != 1 or cursor.get("team") != team):
         raise DriveError(f"{CURSOR}: expected schema version 1 for team {team}")
-    if set(cursor) != set(empty_cursor(team)):
-        raise DriveError(f"{CURSOR}: unexpected keys")
+    if set(cursor) != set(empty_cursor(team, None)):
+        raise DriveError(f"{CURSOR}: unexpected keys (run fetch-transcripts --reset-cursor to rebuild it)")
+    if not isinstance(cursor[FOLDER_KEY], str) or not DRIVE_FOLDER_SHAPE.fullmatch(cursor[FOLDER_KEY]):
+        raise DriveError(f"{CURSOR}: invalid Drive folder")
     if cursor["last_modified_time"] is not None:
         drive_time(cursor["last_modified_time"])
     seen = cursor["seen_ids_at_last_modified"]
@@ -184,11 +213,12 @@ def validate_cursor(cursor, team):
     return cursor
 
 
-def load_cursor(state, team):
+def read_cursor(state, team):
+    """Return the validated cursor, or None when no transcripts have been fetched yet."""
     try:
         return validate_cursor(state.read_json(CURSOR), team)
     except FileNotFoundError:
-        return empty_cursor(team)
+        return None
 
 
 def summary(item, **extra):
@@ -196,11 +226,19 @@ def summary(item, **extra):
             "modified_time": item["modified_time"]} | extra
 
 
-def fetch_transcripts(state, local, client, *, dry_run=False):
-    """Incrementally mirror supported Drive transcripts into `transcripts/<file_id>.txt`."""
+def fetch_transcripts(state, local, client, *, dry_run=False, reset_cursor=False):
+    """Incrementally mirror supported Drive transcripts into `transcripts/<file_id>.txt`.
+
+    The cursor is bound to one folder. `reset_cursor` discards it, so files fetched from a
+    previous folder are no longer tracked and drift analysis ignores them.
+    """
     team = local.team
     folder = local.require_drive_folder()
-    cursor = load_cursor(state, team)
+    cursor = None if reset_cursor else read_cursor(state, team)
+    if cursor is None:
+        cursor = empty_cursor(team, folder)
+    elif cursor[FOLDER_KEY] != folder:
+        raise DriveError(FOLDER_MISMATCH)
     since = cursor["last_modified_time"]
     watermark = drive_time(since) if since else None
     seen = set(cursor["seen_ids_at_last_modified"])
@@ -220,7 +258,7 @@ def fetch_transcripts(state, local, client, *, dry_run=False):
             seen.clear()
         seen.add(item["id"])
 
-    changed = False
+    changed = reset_cursor and not dry_run
     try:
         for item in pending:
             if not supported(item):

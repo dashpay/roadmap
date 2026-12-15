@@ -10,12 +10,13 @@ from pathlib import Path
 
 from .bootstrap import bootstrap
 from .config import ConfigError, load_team
-from .digest import render
+from .digest import render, summary
 from .drift import DataOnlyLLM, load_verified_drift, run_drift
 from .drive_transcripts import DriveClient, fetch_transcripts
 from .github_client import GitHubClient, IncompleteReadError
 from .local_config import load_local
 from .repo_guard import scan
+from .slack import post_digest, slack_token
 from .state_guard import StateGuard, UnsafeStatePathError
 from .sync import sync
 
@@ -45,8 +46,15 @@ def parser():
     options["digest"].add_argument("--format", choices=("slack", "markdown", "json"), default="slack")
     options["digest"].add_argument("--include-drift", action="store_true",
                                    help="Add re-verified findings from drift-report.json")
+    delivery = options["digest"].add_mutually_exclusive_group()
+    delivery.add_argument("--summary-only", action="store_true",
+                          help="Print only a status code and integer counts (no untrusted text)")
+    delivery.add_argument("--post-slack", action="store_true",
+                          help="Post the Slack digest to slack.channel_id and print only delivery status")
     options["fetch-transcripts"].add_argument("--dry-run", action="store_true",
-                                              help="List files to fetch without downloading or moving the cursor")
+                                              help="Count files to fetch without downloading or moving the cursor")
+    options["fetch-transcripts"].add_argument("--reset-cursor", action="store_true",
+                                              help="Discard the cursor and fetched-file list, e.g. after a folder change")
     options["drift"].add_argument("--input-report", metavar="FILE",
                                   help="Verify a candidate JSON report inside the team state directory "
                                        "instead of calling the LLM API")
@@ -116,15 +124,39 @@ def main(argv=None):
             output(result)
             return int(bool(result["github_read_errors"]))
         elif args.command == "fetch-transcripts":
-            output(fetch_transcripts(state, load_local(state), DriveClient(), dry_run=args.dry_run))
+            report = fetch_transcripts(state, load_local(state), DriveClient(), dry_run=args.dry_run,
+                                       reset_cursor=args.reset_cursor)
+            # File names are untrusted Drive text, so only counts reach stdout.
+            output({"team": report["team"], "status": "ok", "dry_run": report["dry_run"],
+                    "listed": report["listed"], "already_processed": report["already_processed"],
+                    **{key: len(report[key]) for key in ("fetched", "would_fetch", "skipped")},
+                    "last_modified_time": report["last_modified_time"]})
         elif args.command == "drift":
             snapshot = load_snapshot(state, args.team, config)
+            folder = load_local(state).drive_folder
             llm = None if args.input_report else DataOnlyLLM.from_env()
-            output(run_drift(snapshot, state, input_report=args.input_report, llm=llm, dry_run=args.dry_run))
+            result = run_drift(snapshot, state, folder=folder, input_report=args.input_report, llm=llm,
+                               dry_run=args.dry_run)
+            # Rejection reasons can quote model output; they stay in drift-report.json.
+            rejected = len(result["rejected_findings"])
+            output({"team": result["team"], "status": "rejected_findings" if rejected else "ok",
+                    "dry_run": result["dry_run"], "written": result["written"],
+                    "findings": result["findings"], "rejected_findings": rejected})
         else:
+            if args.post_slack and args.format != "slack":
+                command.error("--post-slack sends the Slack format")
             snapshot = load_snapshot(state, args.team, config)
-            drift = load_verified_drift(snapshot, state) if args.include_drift else None
-            output(render(snapshot, args.format, dashboard_url=config.pr_hygiene["dashboard_url"], drift=drift))
+            local = load_local(state) if args.include_drift or args.post_slack else None
+            drift = load_verified_drift(snapshot, state, local.drive_folder) if args.include_drift else None
+            dashboard = config.pr_hygiene["dashboard_url"]
+            if args.summary_only:
+                output(summary(snapshot, drift))
+            elif args.post_slack:
+                channel = local.require_slack_channel()
+                payload = render(snapshot, "json", dashboard_url=dashboard, drift=drift)
+                output(post_digest(payload, channel, slack_token()))
+            else:
+                output(render(snapshot, args.format, dashboard_url=dashboard, drift=drift))
         return 0
     except (UnsafeStatePathError, ConfigError) as exc:
         print(f"dash-roadmap: {exc}", file=sys.stderr)

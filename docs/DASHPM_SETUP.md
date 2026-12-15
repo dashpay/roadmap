@@ -37,11 +37,16 @@ slack:
   mention_leads: ["REPLACE_WITH_SLACK_USER_ID"]
 drive:
   folder_id: "REPLACE_WITH_DRIVE_FOLDER_ID"
-  account_hint: "REPLACE_WITH_WORKSPACE_ACCOUNT"
+  account_hint: "REPLACE_WITH_WORKSPACE_EMAIL"
 ```
 
 `DASH_ROADMAP_DRIVE_FOLDER_ID` and `DASH_ROADMAP_SLACK_CHANNEL_ID` override the file
 when set. The folder ID is the last path segment of the Drive folder's URL.
+
+`drive-cursor.json` is bound to the folder it was built from. After changing the
+folder, `fetch-transcripts` refuses to run until a lead reruns it with
+`--reset-cursor`; transcripts from the previous folder are then ignored by `drift`
+and the digest.
 
 ## 3. Credentials
 
@@ -51,6 +56,7 @@ when set. The folder ID is the last path segment of the Drive folder's URL.
 | `DASH_ROADMAP_LLM_URL` | `drift` | HTTPS endpoint ending in `/chat/completions` (OpenAI-compatible) or `/v1/messages` (Anthropic). |
 | `DASH_ROADMAP_LLM_API_KEY` | `drift` | Key for a dedicated, isolated LLM API account. |
 | `DASH_ROADMAP_LLM_MODEL` | `drift` | Model name sent with each request. |
+| `DASH_ROADMAP_SLACK_BOT_TOKEN` | `digest --post-slack` | Bot token with `chat:write`, used only by the CLI to post the digest to `slack.channel_id`. |
 
 `gh auth` with `read:project` covers `sync`. The CLI never logs tokens or keys.
 
@@ -70,22 +76,34 @@ when set. The folder ID is the last path segment of the Drive folder's URL.
 | 2 | Private leads channel | Ivan, Balazs, Sam | Leads confirm the digest is useful; no safety incidents. |
 | 3 | `#platform-internal` | Platform team (Slack user-ID RBAC) | Phase 2 hosted container is live (see below). |
 
-At every stage the bot posts to team channels and runs `--apply` commands only after
-explicit lead confirmation in the conversation.
+The bot never runs `bootstrap`, `sync --sync-project`, or `--apply` commands; leads run
+those in their own terminal. Posting to the Stage 3 team channel requires explicit lead
+confirmation in the conversation.
 
 ## 6. Daily commands
 
+The bot runs only commands whose output is an exit code, fixed status codes, or integer
+counts:
+
 ```sh
-uv run dash-roadmap sync --team platform
-uv run dash-roadmap fetch-transcripts --team platform
-uv run dash-roadmap drift --team platform
-uv run dash-roadmap digest --team platform --include-drift --format slack
+uv run dash-roadmap sync --team platform > /dev/null      # exit code only
+uv run dash-roadmap fetch-transcripts --team platform     # counts only
+uv run dash-roadmap drift --team platform                 # status + counts only
+uv run dash-roadmap digest --team platform --include-drift --summary-only
+uv run dash-roadmap digest --team platform --include-drift --post-slack
 ```
 
-`fetch-transcripts --dry-run` lists the files that would be downloaded without changing
-the cursor. `drift --input-report <file>` verifies a candidate report saved inside the
-team state directory without calling the LLM API; `drift --dry-run` verifies without
-writing `drift-report.json`.
+`--summary-only` prints `team`, `status`, `open_prs`, `linked_prs`, `unmapped_prs`,
+`unknown_prs`, `epics_done`, `epics_total`, `drift_verified_count`,
+`drift_rejected_count`, and `warnings_count`. `--post-slack` sends the escaped digest
+straight from the CLI to Slack (`parse: "none"`, no link names, no unfurls) and prints
+only `ok`, `channel_redacted`, `ts`, and `chars`.
+
+Full digest text and drift details are for humans: read them in Slack, or run
+`digest --include-drift` (optionally `--format markdown`) and
+`drift --input-report <file> --dry-run` in your own terminal.
+`fetch-transcripts --dry-run` counts the files that would be downloaded without changing
+the cursor.
 
 ## 7. Security and isolation boundary
 
@@ -110,7 +128,9 @@ Be precise about what actually isolates the bot.
 **Containment this repository provides, required even in Stages 1 and 2:**
 
 1. Raw GitHub and Drive text never goes into a host-enabled LLM session. The
-   deterministic CLI fetches, escapes, and renders it.
+   deterministic CLI fetches, escapes, renders, and posts it; the bot sees only exit
+   codes, fixed status codes, and integer counts (`--summary-only`, `--post-slack`,
+   and the count-only output of `fetch-transcripts` and `drift`).
 2. `dash-roadmap drift` sends untrusted text only to a data-only HTTP LLM API: no tool
    definitions, no shell, no filesystem, with the data wrapped in
    `<untrusted_github_state>` and `<untrusted_transcript>` blocks that carry a random

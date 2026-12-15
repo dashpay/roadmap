@@ -10,18 +10,21 @@ import json
 import os
 import re
 import secrets
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
+from typing import NamedTuple
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 
 from .drive_transcripts import (
     CURSOR,
+    FOLDER_KEY,
+    FOLDER_MISMATCH,
     MAX_BYTES,
     SHA256,
     TRANSCRIPTS,
     DriveError,
     file_id,
-    load_cursor,
+    read_cursor,
 )
 from .pr_hygiene import RejectRedirects, isoformat, timestamp
 from .state_guard import UnsafeStatePathError
@@ -71,11 +74,19 @@ def snapshot_prs(state):
     return prs
 
 
+def nanoseconds(value):
+    """Nanoseconds since the epoch, keeping the sub-microsecond digits `datetime` drops."""
+    moment, extra = timestamp(value)
+    delta = moment - datetime(1970, 1, 1, tzinfo=UTC)
+    micros = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+    return micros * 1_000 + int(extra)
+
+
 def age_hours(generated_at, since):
     """Whole hours a PR has spent in its stage at snapshot time, rounded down."""
     if since is None:
         return None
-    return (timestamp(generated_at)[0] - timestamp(since)[0]) // timedelta(hours=1)
+    return (nanoseconds(generated_at) - nanoseconds(since)) // (3_600 * 10**9)
 
 
 def text(value, label, limit):
@@ -158,7 +169,8 @@ def verify_finding(finding, state, prs, transcript):
               "summary": text(finding["summary"], "summary", MAX_SUMMARY),
               "recommended_action": text(finding["recommended_action"], "recommended_action", MAX_ACTION)}
     if "epic_key" in finding:
-        if finding["epic_key"] not in {epic["key"] for epic in state["epics"]}:
+        epic_key = finding["epic_key"]
+        if not isinstance(epic_key, str) or epic_key not in {epic["key"] for epic in state["epics"]}:
             raise CitationError("finding epic_key is not in the roadmap snapshot")
         result["epic_key"] = finding["epic_key"]
     citations = finding["citations"]
@@ -212,8 +224,24 @@ def verify_drift_report(candidate, state, read_transcript, *, now=None):
             "findings": accepted, "rejected_findings": rejected}
 
 
-def transcript_reader(guard):
+def active_transcripts(guard, team, folder):
+    """Cursor entries for the configured Drive folder; transcripts outside it are never evidence."""
+    try:
+        cursor = read_cursor(guard, team)
+    except DriveError as exc:
+        raise DriftError(f"{CURSOR} is invalid") from exc
+    if cursor is None:
+        return {}
+    if cursor[FOLDER_KEY] != folder:
+        raise DriftError(FOLDER_MISMATCH)
+    return cursor["files"]
+
+
+def transcript_reader(guard, allowed):
+    """Read only transcripts listed in `allowed` (the active folder's cursor entries)."""
     def read(identifier):
+        if identifier not in allowed:
+            return None
         try:
             return guard.read_bytes(f"{TRANSCRIPTS}/{identifier}.txt", limit=MAX_BYTES)
         except FileNotFoundError:
@@ -226,33 +254,45 @@ def transcript_reader(guard):
     return read
 
 
-def load_verified_drift(state, guard):
-    """Re-verify the stored drift report against the current snapshot and local transcripts.
+class VerifiedDrift(NamedTuple):
+    findings: list
+    warnings: list
+    rejected: int
 
-    Returns `(findings, warnings)`; unverifiable data is omitted and summarized as a warning.
+
+def load_verified_drift(state, guard, folder):
+    """Re-verify the stored drift report against the current snapshot and the active folder's transcripts.
+
+    Unverifiable data is omitted and summarized as a warning; `rejected` counts findings dropped during
+    analysis plus findings that failed re-verification.
     """
     try:
         report = guard.read_json(REPORT)
     except FileNotFoundError:
-        return [], ["drift report not found"]
+        return VerifiedDrift([], ["drift report not found"], 0)
     except (UnicodeError, ValueError):
-        return [], ["drift report is unreadable; drift omitted"]
+        return VerifiedDrift([], ["drift report is unreadable; drift omitted"], 0)
     if not isinstance(report, dict) or report.get("verified") is not True:
-        return [], ["drift report is not verified; drift omitted"]
+        return VerifiedDrift([], ["drift report is not verified; drift omitted"], 0)
     candidate = {key: report.get(key) for key in ("schema_version", "team", "snapshot_generated_at", "findings")}
     try:
-        result = verify_drift_report(candidate, state, transcript_reader(guard))
-    except StaleDriftError:
-        return [], ["drift report is stale for this roadmap snapshot; drift omitted"]
+        allowed = active_transcripts(guard, state["team"], folder)
     except DriftError:
-        return [], ["drift report is invalid; drift omitted"]
+        return VerifiedDrift([], ["transcripts belong to a different Google Drive folder; drift omitted"], 0)
+    try:
+        result = verify_drift_report(candidate, state, transcript_reader(guard, allowed))
+    except StaleDriftError:
+        return VerifiedDrift([], ["drift report is stale for this roadmap snapshot; drift omitted"], 0)
+    except DriftError:
+        return VerifiedDrift([], ["drift report is invalid; drift omitted"], 0)
     warnings = []
     earlier = report.get("rejected_findings")
-    if isinstance(earlier, list) and earlier:
-        warnings.append(f"{len(earlier)} drift findings were rejected during analysis")
+    earlier = len(earlier) if isinstance(earlier, list) else 0
+    if earlier:
+        warnings.append(f"{earlier} drift findings were rejected during analysis")
     if result["rejected_findings"]:
         warnings.append(f"{len(result['rejected_findings'])} drift findings failed re-verification and were omitted")
-    return result["findings"], warnings
+    return VerifiedDrift(result["findings"], warnings, earlier + len(result["rejected_findings"]))
 
 
 def llm_shape(url):
@@ -315,10 +355,20 @@ class DataOnlyLLM:
             data = json.loads(raw)
             if self.shape == "anthropic":
                 blocks = data["content"]
+                if data.get("stop_reason") == "tool_use":
+                    raise DriftError("LLM response requested a tool")
                 if not isinstance(blocks, list) or any(block.get("type") != "text" for block in blocks):
                     raise DriftError("LLM response contained non-text content")
+                if not all(isinstance(block.get("text"), str) for block in blocks):
+                    raise DriftError("LLM response has no text content")
                 return "".join(block["text"] for block in blocks)
-            message = data["choices"][0]["message"]
+            choices = data["choices"]
+            # Every choice must be validated, so only a single-choice reply is accepted.
+            if not isinstance(choices, list) or len(choices) != 1:
+                raise DriftError("LLM response must contain exactly one choice")
+            if choices[0].get("finish_reason") in ("tool_calls", "function_call"):
+                raise DriftError("LLM response requested a tool")
+            message = choices[0]["message"]
             if message.get("tool_calls") or message.get("function_call"):
                 raise DriftError("LLM response contained tool calls")
             if not isinstance(message.get("content"), str):
@@ -373,14 +423,10 @@ def prompt_state(state):
     }
 
 
-def prompt_transcripts(guard, team):
-    """Most recent fetched transcripts whose bytes still match the hash recorded at fetch time."""
-    try:
-        cursor = load_cursor(guard, team)
-    except DriveError as exc:
-        raise DriftError(f"{CURSOR} is invalid") from exc
-    read, selected, budget = transcript_reader(guard), [], MAX_PROMPT_TRANSCRIPT_CHARS
-    entries = sorted(cursor["files"].items(), key=lambda item: (timestamp(item[1]["modified_time"]), item[0]),
+def prompt_transcripts(guard, allowed):
+    """Most recent active-folder transcripts whose bytes still match the hash recorded at fetch time."""
+    read, selected, budget = transcript_reader(guard, allowed), [], MAX_PROMPT_TRANSCRIPT_CHARS
+    entries = sorted(allowed.items(), key=lambda item: (timestamp(item[1]["modified_time"]), item[0]),
                      reverse=True)
     for identifier, entry in entries[:MAX_PROMPT_TRANSCRIPTS]:
         data = read(identifier)
@@ -422,12 +468,9 @@ def parse_candidate(reply):
     return candidate
 
 
-def extract_candidate(state, guard, llm):
-    prompt = build_prompt(state, prompt_transcripts(guard, state["team"]))
-    candidate = parse_candidate(llm.complete(SYSTEM_PROMPT, prompt))
-    # This process supplied the snapshot, so it binds the reply to that snapshot.
-    candidate["team"], candidate["snapshot_generated_at"] = state["team"], state["generated_at"]
-    return candidate
+def extract_candidate(state, guard, llm, allowed):
+    # The reply keeps its own team and snapshot_generated_at so verification rejects stale or cross-team output.
+    return parse_candidate(llm.complete(SYSTEM_PROMPT, build_prompt(state, prompt_transcripts(guard, allowed))))
 
 
 def read_input_report(guard, path):
@@ -437,12 +480,17 @@ def read_input_report(guard, path):
         raise DriftError("Input report is not valid JSON") from exc
 
 
-def run_drift(state, guard, *, input_report=None, llm=None, dry_run=False, now=None):
+def run_drift(state, guard, *, folder, input_report=None, llm=None, dry_run=False, now=None):
+    """Verify a candidate report (from `input_report` or the LLM) and store it unless `dry_run`.
+
+    `folder` is the configured Drive folder; only its fetched transcripts can back citations.
+    """
+    allowed = active_transcripts(guard, state["team"], folder)
     if input_report is not None:
         candidate = read_input_report(guard, input_report)
     else:
-        candidate = extract_candidate(state, guard, llm or DataOnlyLLM.from_env())
-    report = verify_drift_report(candidate, state, transcript_reader(guard), now=now)
+        candidate = extract_candidate(state, guard, llm or DataOnlyLLM.from_env(), allowed)
+    report = verify_drift_report(candidate, state, transcript_reader(guard, allowed), now=now)
     if not dry_run:
         guard.write_json(REPORT, report)
     return {"team": state["team"], "dry_run": dry_run, "written": not dry_run,

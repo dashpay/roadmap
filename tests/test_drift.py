@@ -11,10 +11,12 @@ from dash_roadmap.drift import (
     DataOnlyLLM,
     DriftError,
     StaleDriftError,
+    active_transcripts,
     age_hours,
     build_prompt,
     llm_shape,
     run_drift,
+    transcript_reader,
     verify_drift_report,
 )
 from dash_roadmap.drive_transcripts import CURSOR, empty_cursor
@@ -28,6 +30,8 @@ TRANSCRIPT_ID = "standup-2026-12-15"
 TRANSCRIPT = "Alice: The PQ wallet PR is waiting on review.\nBob: I will review it tomorrow.\n"
 QUOTE = "The PQ wallet PR is waiting on review."
 SHA = hashlib.sha256(TRANSCRIPT.encode()).hexdigest()
+FOLDER = "synthetic-drive-folder-0001"
+OTHER_FOLDER = "synthetic-drive-folder-0002"
 
 
 def pr(key, stage, since):
@@ -80,6 +84,17 @@ def test_age_hours_is_floor_of_elapsed_hours():
     assert age_hours(GENERATED, None) is None
 
 
+@pytest.mark.parametrize("generated, since, expected", [
+    (GENERATED, "2026-12-14T04:00:00.000000001Z", 29),
+    (GENERATED, "2026-12-14T04:00:00.0000001Z", 29),
+    ("2026-12-15T10:00:00.000000999Z", "2026-12-14T04:00:00.000001Z", 29),
+    ("2026-12-15T10:00:00.000001001Z", "2026-12-14T04:00:00.000001001Z", 30),
+    ("2026-12-15T10:00:00.000000001Z", "2026-12-14T04:00:00Z", 30),
+])
+def test_age_hours_keeps_nanosecond_precision(generated, since, expected):
+    assert age_hours(generated, since) == expected
+
+
 def test_accepts_verified_snapshot_and_transcript_citations():
     span = TRANSCRIPT.index(QUOTE)
     report = verify_drift_report(candidate(
@@ -121,6 +136,9 @@ def test_accepts_verified_snapshot_and_transcript_citations():
     (finding(snapshot_citation(), summary=""), "summary"),
     (finding(snapshot_citation(), recommended_action=" "), "recommended_action"),
     (finding(snapshot_citation(), epic_key="9.9/unknown"), "epic_key"),
+    (finding(snapshot_citation(), epic_key=["5.2/pq-dashpay"]), "epic_key"),
+    (finding(snapshot_citation(), epic_key={"key": EPIC}), "epic_key"),
+    (finding(snapshot_citation(), epic_key=None), "epic_key"),
     (finding(snapshot_citation(), surprise=1), "unknown"),
     ({"classification": "slipping"}, "missing"),
     ("not an object", "object"),
@@ -166,7 +184,7 @@ def test_caps_number_of_findings():
 def seed(state_guard, content=TRANSCRIPT):
     state_guard.write_json("roadmap-state.json", make_state())
     state_guard.write_bytes(f"transcripts/{TRANSCRIPT_ID}.txt", content.encode())
-    cursor = empty_cursor("platform")
+    cursor = empty_cursor("platform", FOLDER)
     cursor["files"][TRANSCRIPT_ID] = {
         "name": "Standup", "mime_type": "text/plain", "modified_time": "2026-12-15T09:00:00.000Z",
         "sha256": hashlib.sha256(content.encode()).hexdigest(), "saved_file": f"transcripts/{TRANSCRIPT_ID}.txt",
@@ -178,7 +196,7 @@ def seed(state_guard, content=TRANSCRIPT):
 def test_input_report_is_verified_and_stored_without_llm(state):
     seed(state)
     state.write_json("candidate.json", candidate(finding(snapshot_citation()), finding()))
-    result = run_drift(make_state(), state, input_report="candidate.json")
+    result = run_drift(make_state(), state, folder=FOLDER, input_report="candidate.json")
     assert result["findings"] == 1 and result["written"]
     assert result["rejected_findings"] == [{"index": 1, "reason": "finding has no citations"}]
     stored = state.read_json(REPORT)
@@ -188,7 +206,7 @@ def test_input_report_is_verified_and_stored_without_llm(state):
 def test_dry_run_does_not_write_report(state):
     seed(state)
     state.write_json("candidate.json", candidate(finding(snapshot_citation())))
-    assert run_drift(make_state(), state, input_report="candidate.json", dry_run=True)["written"] is False
+    assert run_drift(make_state(), state, folder=FOLDER, input_report="candidate.json", dry_run=True)["written"] is False
     assert not (state.team_root / REPORT).exists()
 
 
@@ -197,12 +215,13 @@ def test_input_report_must_stay_inside_team_root(state, tmp_path):
     outside = tmp_path / "candidate.json"
     outside.write_text(json.dumps(candidate()))
     with pytest.raises(UnsafeStatePathError):
-        run_drift(make_state(), state, input_report=str(outside))
+        run_drift(make_state(), state, folder=FOLDER, input_report=str(outside))
     with pytest.raises(UnsafeStatePathError):
-        run_drift(make_state(), state, input_report="../candidate.json")
+        run_drift(make_state(), state, folder=FOLDER, input_report="../candidate.json")
 
 
-def test_cli_drift_with_input_report(state, capsys):
+def test_cli_drift_with_input_report(state, capsys, monkeypatch):
+    monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
     seed(state)
     snapshot = make_state()
     state.write_json("roadmap-state.json", snapshot)
@@ -210,7 +229,9 @@ def test_cli_drift_with_input_report(state, capsys):
     root = str(state.team_root.parent.parent)
     assert main(["drift", "--team", "platform", "--state-dir", root, "--input-report", "candidate.json",
                  "--dry-run"]) == 0
-    assert json.loads(capsys.readouterr().out)["findings"] == 1
+    printed = json.loads(capsys.readouterr().out)
+    assert printed == {"team": "platform", "status": "ok", "dry_run": True, "written": False,
+                       "findings": 1, "rejected_findings": 0}
     assert not (state.team_root / REPORT).exists()
     state.write_json("candidate.json", candidate(team="core"))
     assert main(["drift", "--team", "platform", "--state-dir", root, "--input-report", "candidate.json"]) == 1
@@ -241,12 +262,11 @@ def test_llm_request_has_no_tools_and_wraps_untrusted_data(state, url, shape):
     reply_text = json.dumps(candidate(
         finding(snapshot_citation(), transcript_citation(transcript_sha256=hashlib.sha256(content.encode()).hexdigest())),
         finding(transcript_citation(quote="Everything is on track.")),
-        team="wrong", snapshot_generated_at="wrong",
     ))
     reply = ({"content": [{"type": "text", "text": reply_text}]} if shape == "anthropic"
              else openai_reply(f"```json\n{reply_text}\n```"))
     transport = FakeLLM(reply)
-    result = run_drift(snapshot, state, llm=DataOnlyLLM(url, "synthetic-key", "model-x", transport))
+    result = run_drift(snapshot, state, folder=FOLDER, llm=DataOnlyLLM(url, "synthetic-key", "model-x", transport))
     assert result["findings"] == 1 and len(result["rejected_findings"]) == 1
 
     [(sent_url, headers, payload, _)] = transport.requests
@@ -270,11 +290,43 @@ def test_llm_request_has_no_tools_and_wraps_untrusted_data(state, url, shape):
     assert content in user
 
 
+@pytest.mark.parametrize("changes, error", [({"team": "core"}, DriftError),
+                                            ({"snapshot_generated_at": "2026-12-15T09:00:00Z"}, StaleDriftError),
+                                            ({"team": None, "snapshot_generated_at": None}, DriftError)])
+def test_llm_reply_for_another_team_or_snapshot_is_rejected(state, changes, error):
+    seed(state)
+    reply = openai_reply(json.dumps(candidate(finding(snapshot_citation())) | changes))
+    llm = DataOnlyLLM("https://llm.example.invalid/v1/chat/completions", "k", "m", FakeLLM(reply))
+    with pytest.raises(error):
+        run_drift(make_state(), state, folder=FOLDER, llm=llm)
+    assert not (state.team_root / REPORT).exists()
+
+
+def test_transcripts_are_scoped_to_the_active_drive_folder(state):
+    seed(state)
+    assert set(active_transcripts(state, "platform", FOLDER)) == {TRANSCRIPT_ID}
+    read = transcript_reader(state, active_transcripts(state, "platform", FOLDER))
+    assert read(TRANSCRIPT_ID) == TRANSCRIPT.encode()
+    state.write_bytes("transcripts/stray-file.txt", TRANSCRIPT.encode())
+    assert read("stray-file") is None
+    report = verify_drift_report(candidate(finding(transcript_citation(transcript_file_id="stray-file"))),
+                                 make_state(), read)
+    assert "not available locally" in report["rejected_findings"][0]["reason"]
+    for folder in (OTHER_FOLDER, None):
+        with pytest.raises(DriftError, match="different Google Drive folder"):
+            active_transcripts(state, "platform", folder)
+    state.write_json("candidate.json", candidate(finding(transcript_citation())))
+    with pytest.raises(DriftError, match="different Google Drive folder"):
+        run_drift(make_state(), state, folder=OTHER_FOLDER, input_report="candidate.json")
+    (state.team_root / CURSOR).unlink()
+    assert active_transcripts(state, "platform", None) == {}
+
+
 def test_prompt_skips_transcripts_whose_hash_changed(state):
     seed(state)
     (state.team_root / "transcripts" / f"{TRANSCRIPT_ID}.txt").write_text("tampered")
     transport = FakeLLM(openai_reply(json.dumps(candidate())))
-    run_drift(make_state(), state, llm=DataOnlyLLM("https://llm.example.invalid/v1/chat/completions", "k",
+    run_drift(make_state(), state, folder=FOLDER, llm=DataOnlyLLM("https://llm.example.invalid/v1/chat/completions", "k",
                                                    "m", transport))
     assert "<untrusted_transcript" not in transport.requests[0][2]["messages"][1]["content"]
 
@@ -283,6 +335,21 @@ def test_prompt_skips_transcripts_whose_hash_changed(state):
     ("https://llm.example.invalid/v1/messages", {"content": [{"type": "tool_use", "name": "shell", "input": {}}]}),
     ("https://llm.example.invalid/v1/chat/completions",
      openai_reply(None, tool_calls=[{"type": "function", "function": {"name": "shell"}}])),
+    ("https://llm.example.invalid/v1/messages",
+     {"content": [{"type": "text", "text": json.dumps(candidate())}], "stop_reason": "tool_use"}),
+    ("https://llm.example.invalid/v1/chat/completions",
+     {"choices": [openai_reply(json.dumps(candidate()))["choices"][0]] * 2}),
+    ("https://llm.example.invalid/v1/chat/completions",
+     {"choices": [openai_reply(json.dumps(candidate()))["choices"][0],
+                  {"message": {"role": "assistant", "content": None, "tool_calls": [{"type": "function"}]}}]}),
+    ("https://llm.example.invalid/v1/chat/completions", {"choices": []}),
+    ("https://llm.example.invalid/v1/chat/completions",
+     openai_reply(json.dumps(candidate())) | {"choices": [{"finish_reason": "tool_calls",
+                                                           "message": {"content": json.dumps(candidate())}}]}),
+    ("https://llm.example.invalid/v1/chat/completions",
+     {"choices": [{"finish_reason": "function_call", "message": {"content": json.dumps(candidate())}}]}),
+    ("https://llm.example.invalid/v1/chat/completions",
+     {"choices": [{"message": {"content": [{"type": "text", "text": "{}"}]}}]}),
     ("https://llm.example.invalid/v1/chat/completions", openai_reply("not json")),
     ("https://llm.example.invalid/v1/chat/completions", openai_reply("[]")),
     ("https://llm.example.invalid/v1/chat/completions", {"error": "rate limited"}),
@@ -290,7 +357,7 @@ def test_prompt_skips_transcripts_whose_hash_changed(state):
 def test_rejects_tool_use_and_malformed_llm_replies(state, url, reply):
     seed(state)
     with pytest.raises(DriftError):
-        run_drift(make_state(), state, llm=DataOnlyLLM(url, "k", "m", FakeLLM(reply)))
+        run_drift(make_state(), state, folder=FOLDER, llm=DataOnlyLLM(url, "k", "m", FakeLLM(reply)))
     assert not (state.team_root / REPORT).exists()
 
 

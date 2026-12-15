@@ -150,7 +150,7 @@ def size(text):
 
 
 def render(state, format_="slack", *, dashboard_url=DEFAULT_DASHBOARD, drift=None):
-    """Render the digest; `drift` is `(verified_findings, warnings)` from `load_verified_drift`."""
+    """Render the digest; `drift` is the `(findings, warnings, ...)` result of `load_verified_drift`."""
     if format_ not in {"slack", "markdown", "json"}:
         raise ValueError("Unknown digest format")
     markdown = format_ == "markdown"
@@ -163,7 +163,7 @@ def render(state, format_="slack", *, dashboard_url=DEFAULT_DASHBOARD, drift=Non
     release = plain(str(state["active_release"])[:80], markdown=markdown)
     team = plain(str(state["team"])[:32], markdown=markdown)
     header = f"{bold}{team} roadmap · {release}{bold}\n{plain(freshness(state), markdown=markdown)}"
-    findings, drift_warnings = drift or ((), ())
+    findings, drift_warnings = (drift[0], drift[1]) if drift else ((), ())
     if drift_warnings:
         header += "\n" + plain("Drift warning: " + "; ".join(drift_warnings) + ".", markdown=markdown)
     footer = " · ".join((link(state["project_url"], "Roadmap Project", markdown),
@@ -193,3 +193,37 @@ def render(state, format_="slack", *, dashboard_url=DEFAULT_DASHBOARD, drift=Non
     if format_ == "json":
         return {"text": text, "parse": "none", "link_names": False, "unfurl_links": False, "unfurl_media": False}
     return text
+
+
+def count(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("Snapshot count must be a nonnegative integer")
+    return value
+
+
+def summary(state, drift=None):
+    """Fixed status codes and integer counts only, safe to hand to a host-privileged agent.
+
+    No titles, logins, quotes, warnings text, or model prose are included.
+    """
+    prs = {}
+    for epic in state["epics"]:
+        for pr in epic["linked_prs"]:
+            prs.setdefault(pr["key"], pr)
+    linked = len(prs)
+    unmapped = {pr["key"] for pr in state["unmapped_prs"]}
+    for pr in state["unmapped_prs"]:
+        prs.setdefault(pr["key"], pr)
+    active = set(state["active_gates"])
+    gates = [gate for gate in state["gates"] if gate["name"] in active]
+    findings, drift_warnings, rejected = drift if drift else ((), (), 0)
+    warnings = int(freshness(state).startswith("Warning")) + len(drift_warnings)
+    return {
+        "team": state["team"], "status": "warning" if warnings else "ok",
+        "open_prs": len(prs), "linked_prs": linked, "unmapped_prs": len(unmapped),
+        "unknown_prs": sum(pr["hygiene_status"] == "unknown" for pr in prs.values()),
+        "epics_done": sum(count(gate["epics_done"]) for gate in gates),
+        "epics_total": sum(count(gate["epics_total"]) for gate in gates),
+        "drift_verified_count": len(findings), "drift_rejected_count": count(rejected),
+        "warnings_count": warnings,
+    }

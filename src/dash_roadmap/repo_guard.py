@@ -13,7 +13,7 @@ FORBIDDEN_FILES = (
     "local.yml", "*.local.yml", "roadmap-state.json", "drive-cursor.json", "drift-report.json",
     "*.vtt", "*.srt", "*.bak", "*.sqlite*", ".env*",
 )
-SLACK_ID = re.compile(rb"\b[CGU](?=[A-Z0-9]*[0-9])[A-Z0-9]{8,}\b")
+SLACK_ID = re.compile(rb"\b[CGUDW](?=[A-Z0-9]*[0-9])[A-Z0-9]{8,}\b")
 SLACK_FIXTURES = {"tests/fixtures/synthetic-slack-ids.txt"}
 EMAIL_LOCAL = rb"[A-Za-z0-9.!#$%&'*+/=?^_\x60{|}~-]"
 EMAIL = re.compile(rb"(?<!" + EMAIL_LOCAL + rb")" + EMAIL_LOCAL + rb"+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
@@ -31,8 +31,20 @@ DRIVE_URL = re.compile(
     rb"\bdrive\.google\.com/(?:drive/(?:u/\d+/)?folders/|open\?id=|file/d/)[A-Za-z0-9_-]{10,}",
     re.IGNORECASE,
 )
-PLACEHOLDER = re.compile(rb"(?:\.\.\.|null|none|placeholder|<[^>]+>|\$\{[^}]+\}|REPLACE_WITH_[A-Z0-9_]+)",
-                         re.IGNORECASE)
+# Exact template literals documented in docs/DASHPM_SETUP.md; any other REPLACE_WITH_ value is a binding.
+TEMPLATE_PLACEHOLDERS = rb"REPLACE_WITH_(?:DRIVE_FOLDER_ID|SLACK_CHANNEL_ID|SLACK_USER_ID|WORKSPACE_EMAIL)"
+PLACEHOLDER = re.compile(
+    rb"(?:\.\.\.|null|none|placeholder|<[^>]+>|\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|" + TEMPLATE_PLACEHOLDERS + rb")",
+    re.IGNORECASE,
+)
+ENV_VALUE = rb"""(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"'\x60,;]+))"""
+ENV_NAMES = rb"DASH_ROADMAP_(?:DRIVE_FOLDER_ID|SLACK_CHANNEL_ID)"
+ENV_BINDINGS = (
+    # Shell, dotenv, YAML, and JSON assignments.
+    re.compile(rb"""(?<![\w-])""" + ENV_NAMES + rb"""["']?[ \t]*[:=][ \t]*""" + ENV_VALUE),
+    # fish: set -gx NAME value
+    re.compile(rb"""(?<![\w-])set(?:[ \t]+-[A-Za-z]+)+[ \t]+""" + ENV_NAMES + rb"""[ \t]+""" + ENV_VALUE),
+)
 TOKEN = re.compile(
     rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     rb"xox[aboprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|"
@@ -121,11 +133,22 @@ def has_drive_binding(data):
     return False
 
 
+def has_env_binding(data):
+    for pattern in ENV_BINDINGS:
+        for match in pattern.finditer(data):
+            value = next(value.strip() for value in match.groups() if value is not None)
+            if value and not PLACEHOLDER.fullmatch(value):
+                return True
+    return False
+
+
 def content_violations(path, data):
     if path not in SLACK_FIXTURES and SLACK_ID.search(data):
         yield "Slack ID"
     if has_drive_binding(data):
         yield "Drive folder binding"
+    if has_env_binding(data):
+        yield "private binding environment variable"
     if path != "LICENSE" and EMAIL.search(data):
         yield "email address"
     if TOKEN.search(data):
