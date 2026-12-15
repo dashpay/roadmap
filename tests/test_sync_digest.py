@@ -1,11 +1,19 @@
 
+import hashlib
+from datetime import timedelta
 from unittest.mock import Mock
 
 import pytest
 from test_pr_hygiene import EXPIRED, NOW, make_feed
 
 from dash_roadmap.bootstrap import FIELD
+from dash_roadmap.cli import main
 from dash_roadmap.digest import render
+from dash_roadmap.drift import (
+    load_verified_drift,
+    transcript_reader,
+    verify_drift_report,
+)
 from dash_roadmap.github_client import IncompleteReadError
 from dash_roadmap.pr_hygiene import read_snapshot
 from dash_roadmap.sync import epic_keys, sync
@@ -318,3 +326,132 @@ def test_digest_stops_at_first_over_budget_line_and_drops_orphan_heading(platfor
     after = render(snapshot, format_)
     assert "Unmapped PRs (3)" in after and "First short title" in after
     assert "Later short title" not in after
+
+
+HOSTILE = "> *ship it* _now_ ~never~ " + chr(96) + "rm" + chr(96) + " <!channel> & <https://evil.example|click>"
+
+
+def drift_fixture(platform, state, transcript=None, *, findings=None, unmapped=0):
+    github, feed = GitHub(platform), make_feed(platform)
+    github.repo_reads[PRIMARY] = [live_pr(PRIMARY, 6807)]
+    github.repo_reads[PRIMARY] += [live_pr(PRIMARY, 300 + i) | {"title": "x" * 80} for i in range(unmapped)]
+    feed["prs"]["prs"] = [hygiene_pr(PRIMARY, 6807) | {"since": "2026-12-14T09:00:00Z"}]
+    read(platform, state, github, feed)
+    snapshot = state.read_json("roadmap-state.json")
+    transcript = transcript or f"Alice: {HOSTILE}\nBob: fine\n"
+    state.write_bytes("transcripts/standup-1.txt", transcript.encode())
+    digest = hashlib.sha256(transcript.encode()).hexdigest()
+    cite = {"type": "transcript", "transcript_file_id": "standup-1", "transcript_sha256": digest,
+            "speaker": "Alice *boss*", "quote": HOSTILE}
+    pr_cite = {"type": "snapshot", "pr_key": f"{PRIMARY}#6807", "stage": "mergeable", "age_hours": 25}
+    findings = findings if findings is not None else [
+        {"classification": "slipping", "summary": "*Urgent* <!here> wallet slips", "recommended_action": "_Merge_ it",
+         "citations": [pr_cite, cite]},
+    ]
+    candidate = {"schema_version": 1, "team": "platform", "snapshot_generated_at": snapshot["generated_at"],
+                 "findings": findings}
+    state.write_json("drift-report.json", verify_drift_report(candidate, snapshot, transcript_reader(state)))
+    return snapshot
+
+
+def test_digest_drift_section_neutralizes_hostile_quotes(platform, state):
+    snapshot = drift_fixture(platform, state)
+    drift = load_verified_drift(snapshot, state)
+    assert len(drift[0]) == 1 and drift[1] == []
+    text = render(snapshot, drift=drift)
+    assert "*Meeting &amp; standup drift*" in text
+    assert "• Slipping: ＊Urgent＊ &lt;!here&gt; wallet slips · Next: ＿Merge＿ it" in text
+    assert "<https://github.com/dashpay/platform/pull/6807|dashpay/platform#6807> (mergeable, 25h)" in text
+    assert ("“&gt; ＊ship it＊ ＿now＿ ～never～ ｀rm｀ &lt;!channel&gt; &amp; &lt;https://evil.example|click&gt;”"
+            " (Alice ＊boss＊)") in text
+    assert "<!channel>" not in text and "<!here>" not in text and "<https://evil" not in text
+    assert all(not line.startswith(">") for line in text.splitlines())
+    markdown = render(snapshot, "markdown", drift=drift)
+    assert "**Meeting &amp; standup drift**" in markdown and "evil.example\\|click" in markdown
+    assert render(snapshot) == render(snapshot, drift=None)
+    assert "standup drift" not in render(snapshot)
+
+
+def test_digest_omits_stale_drift_with_warning(platform, state):
+    drift_fixture(platform, state)
+    github, feed = GitHub(platform), make_feed(platform)
+    github.repo_reads[PRIMARY] = [live_pr(PRIMARY, 6807)]
+    feed["prs"]["prs"] = [hygiene_pr(PRIMARY, 6807)]
+    sync(platform, state, github, now=NOW + timedelta(minutes=5),
+         hygiene_reader=lambda settings, repos, now: read_snapshot(settings, repos, now=now,
+                                                                     fetch=lambda _, name: feed[name]))
+    snapshot = state.read_json("roadmap-state.json")
+    text = render(snapshot, drift=load_verified_drift(snapshot, state))
+    assert text.splitlines()[2] == "Drift warning: drift report is stale for this roadmap snapshot; drift omitted."
+    assert "standup drift" not in text and text.endswith("PR Hygiene dashboard>")
+
+
+def test_digest_drops_findings_that_fail_reverification(platform, state):
+    good = {"classification": "on_plan", "summary": "Merge-ready", "recommended_action": "Merge",
+            "citations": [{"type": "snapshot", "pr_key": f"{PRIMARY}#6807", "stage": "mergeable", "age_hours": 25}]}
+    quoted = {"classification": "blocked", "summary": "Quote-based", "recommended_action": "Ask",
+              "citations": [{"type": "transcript", "transcript_file_id": "standup-1",
+                             "transcript_sha256": hashlib.sha256(b"Bob: blocked on keys\n").hexdigest(),
+                             "speaker": "Bob", "quote": "blocked on keys"}]}
+    invented = quoted | {"summary": "Invented", "citations": [quoted["citations"][0] | {"quote": "all good"}]}
+    snapshot = drift_fixture(platform, state, "Bob: blocked on keys\n", findings=[good, quoted, invented])
+    assert len(state.read_json("drift-report.json")["rejected_findings"]) == 1
+    state.write_bytes("transcripts/standup-1.txt", b"Bob: rewritten after verification\n")
+    findings, warnings = load_verified_drift(snapshot, state)
+    assert [row["summary"] for row in findings] == ["Merge-ready"]
+    assert warnings == ["1 drift findings were rejected during analysis",
+                        "1 drift findings failed re-verification and were omitted"]
+    text = render(snapshot, drift=(findings, warnings))
+    assert "Merge-ready" in text and "Quote-based" not in text and "Invented" not in text
+    assert "Drift warning: 1 drift findings were rejected during analysis; 1 drift findings failed" in text
+
+
+@pytest.mark.parametrize("report, warning", [
+    (None, "drift report not found"),
+    ({"schema_version": 1, "verified": False}, "drift report is not verified; drift omitted"),
+    ({"schema_version": 1, "verified": True, "team": "core", "snapshot_generated_at": None, "findings": []},
+     "drift report is invalid; drift omitted"),
+])
+def test_digest_warns_on_missing_or_unverified_drift(platform, state, report, warning):
+    snapshot = drift_fixture(platform, state)
+    if report is None:
+        (state.team_root / "drift-report.json").unlink()
+    else:
+        state.write_json("drift-report.json", report)
+    assert load_verified_drift(snapshot, state) == ([], [warning])
+
+
+@pytest.mark.parametrize("hostile", [True, False])
+def test_digest_drift_budget_keeps_warning_header_and_footer(platform, state, hostile):
+    quote = "&" * 900 if hostile else "We will slip the wallet work & the SDK release by a week."
+    transcript = f"Alice: {quote}\n"
+    cite = {"type": "transcript", "transcript_file_id": "standup-1",
+            "transcript_sha256": hashlib.sha256(transcript.encode()).hexdigest(),
+            "speaker": "Alice" * (20 if hostile else 1), "quote": quote}
+    summary, action = ("<" * 500, "*" * 500) if hostile else ("Wallet work slips a week", "Re-plan the gate")
+    findings = [{"classification": "scope_shift", "summary": summary, "recommended_action": action,
+                 "citations": [cite] * 10} for _ in range(50)]
+    snapshot = drift_fixture(platform, state, transcript, findings=findings, unmapped=60)
+    snapshot["pr_hygiene"]["available"] = False
+    findings, warnings = load_verified_drift(snapshot, state)
+    assert len(findings) == 50
+    for format_ in ("slack", "markdown"):
+        text = render(snapshot, format_, drift=(findings, warnings + ["synthetic warning"]))
+        assert len(text.encode()) < 3900
+        lines = text.splitlines()
+        assert "Warning: PR Hygiene snapshot unavailable" in lines[1]
+        assert lines[2] == "Drift warning: synthetic warning."
+        assert ("standup drift" in text) is not hostile
+        if not hostile:
+            assert "(Alice); +8 more" in text and 0 < text.count("Scope shift") < 50
+        assert text.endswith("PR Hygiene dashboard>" if format_ == "slack"
+                             else "[PR Hygiene dashboard](https://pr-hygiene.services.dash.org/)")
+
+
+def test_cli_digest_include_drift(platform, state, capsys):
+    drift_fixture(platform, state)
+    root = str(state.team_root.parent.parent)
+    assert main(["digest", "--team", "platform", "--state-dir", root, "--include-drift"]) == 0
+    assert "*Meeting &amp; standup drift*" in capsys.readouterr().out
+    assert main(["digest", "--team", "platform", "--state-dir", root]) == 0
+    assert "standup drift" not in capsys.readouterr().out

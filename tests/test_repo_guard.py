@@ -58,6 +58,16 @@ def test_private_bindings_email_and_tokens():
     assert list(content_violations("file", b"ghp_" + b"a" * 30)) == ["credential pattern"]
 
 
+def test_setup_template_placeholders_are_clean():
+    template = b'drive:\n  folder_' + b'id: "REPLACE_WITH_DRIVE_FOLDER_ID"\n'
+    assert list(content_violations("docs/DASHPM_SETUP.md", template)) == []
+    assert list(content_violations("docs/DASHPM_SETUP.md", template.replace(b"REPLACE_WITH_", b"REAL"))) == [
+        "Drive folder binding"]
+    root = Path(__file__).resolve().parents[1]
+    for path in ("docs/DASHPM_SETUP.md", "skills/dashpm/SOUL.md", "skills/dashpm/roadmap-ops/SKILL.md"):
+        assert list(content_violations(path, (root / path).read_bytes())) == []
+
+
 def test_email_scan_is_fast_on_long_ascii_runs():
     data = b"a" * 65_536
     start = perf_counter()

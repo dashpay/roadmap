@@ -46,6 +46,7 @@ dashpay/roadmap/
     pre-commit                    # Runs `dash-roadmap check-repo --staged` before commits leave local disk
   docs/
     SPEC.md                       # This specification
+    DASHPM_SETUP.md               # DashPM bot setup, staged rollout, isolation boundary
   teams/
     platform/
       config.yml                  # Public team config (GitHub org/project, per-repo branches/milestones, status map)
@@ -60,8 +61,12 @@ dashpay/roadmap/
     bootstrap.py                  # Idempotent Project V2 cleanup + fields/milestones/epics (dry-run default)
     sync.py                       # Deterministic roadmap-state.json builder + safe Project summary sync
     digest.py                     # Deterministic Slack/Markdown formatter (escaped, budget-reserved <3900 chars)
-    cli.py                        # Unified CLI: `dash-roadmap {bootstrap,sync,digest,check-repo}`
-  skills/                         # DashPM Orca bot skills (Layer B)
+    local_config.py               # Layer B: private local.yml + env overrides (placeholder-rejecting)
+    drive_transcripts.py          # Layer B: incremental Google Drive transcript fetch (`fetch-transcripts`)
+    drift.py                      # Layer B: data-only LLM extractor + deterministic citation verifier (`drift`)
+    cli.py                        # Unified CLI: `dash-roadmap {bootstrap,sync,digest,fetch-transcripts,drift,check-repo}`
+  skills/
+    dashpm/                       # DashPM Orca bot SOUL.md + roadmap-ops skill (Layer B)
   tests/                          # Unit, fixture, state-guard, pagination, dry-run, escaping tests
   .github/workflows/ci.yml        # uv pytest + ruff + check-repo --tracked
   pyproject.toml                  # Python >=3.12, managed with uv

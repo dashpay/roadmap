@@ -11,7 +11,10 @@ from pathlib import Path
 from .bootstrap import bootstrap
 from .config import ConfigError, load_team
 from .digest import render
+from .drift import DataOnlyLLM, load_verified_drift, run_drift
+from .drive_transcripts import DriveClient, fetch_transcripts
 from .github_client import GitHubClient, IncompleteReadError
+from .local_config import load_local
 from .repo_guard import scan
 from .state_guard import StateGuard, UnsafeStatePathError
 from .sync import sync
@@ -25,6 +28,8 @@ def parser():
         "bootstrap": "Plan canonical Project fields, milestones, and epics",
         "sync": "Write a roadmap snapshot from GitHub and PR Hygiene",
         "digest": "Render a local snapshot",
+        "fetch-transcripts": "Mirror new meeting transcripts from the private Google Drive folder",
+        "drift": "Verify evidence-grounded drift findings against the local snapshot",
     }.items():
         sub = commands.add_parser(name, help=help_)
         sub.add_argument("--team", required=True)
@@ -38,6 +43,14 @@ def parser():
     options["bootstrap"].add_argument("--update-due-dates", action="store_true")
     options["sync"].add_argument("--sync-project", action="store_true")
     options["digest"].add_argument("--format", choices=("slack", "markdown", "json"), default="slack")
+    options["digest"].add_argument("--include-drift", action="store_true",
+                                   help="Add re-verified findings from drift-report.json")
+    options["fetch-transcripts"].add_argument("--dry-run", action="store_true",
+                                              help="List files to fetch without downloading or moving the cursor")
+    options["drift"].add_argument("--input-report", metavar="FILE",
+                                  help="Verify a candidate JSON report inside the team state directory "
+                                       "instead of calling the LLM API")
+    options["drift"].add_argument("--dry-run", action="store_true", help="Verify without writing drift-report.json")
     check = commands.add_parser("check-repo", help="Scan Git objects for private runtime data")
     mode = check.add_mutually_exclusive_group(required=True)
     for name in ("staged", "pre-push", "tracked"):
@@ -54,6 +67,16 @@ def config_root():
     except subprocess.CalledProcessError:
         return Path.cwd()
     return Path(top)
+
+
+def load_snapshot(state, team, config):
+    snapshot = state.read_json("roadmap-state.json")
+    if (not isinstance(snapshot, dict) or type(snapshot.get("schema_version")) is not int
+            or snapshot["schema_version"] != 1 or snapshot.get("team") != team):
+        raise ValueError("Expected a version 1 snapshot for the selected team")
+    if snapshot.get("project_url") != config.project_url:
+        raise ValueError("Snapshot Project does not match the configured team")
+    return snapshot
 
 
 def output(result):
@@ -92,14 +115,16 @@ def main(argv=None):
                           sync_project=args.sync_project, apply=args.apply)
             output(result)
             return int(bool(result["github_read_errors"]))
+        elif args.command == "fetch-transcripts":
+            output(fetch_transcripts(state, load_local(state), DriveClient(), dry_run=args.dry_run))
+        elif args.command == "drift":
+            snapshot = load_snapshot(state, args.team, config)
+            llm = None if args.input_report else DataOnlyLLM.from_env()
+            output(run_drift(snapshot, state, input_report=args.input_report, llm=llm, dry_run=args.dry_run))
         else:
-            snapshot = state.read_json("roadmap-state.json")
-            if (not isinstance(snapshot, dict) or type(snapshot.get("schema_version")) is not int
-                    or snapshot["schema_version"] != 1 or snapshot.get("team") != args.team):
-                raise ValueError("Expected a version 1 snapshot for the selected team")
-            if snapshot.get("project_url") != config.project_url:
-                raise ValueError("Snapshot Project does not match the configured team")
-            output(render(snapshot, args.format, dashboard_url=config.pr_hygiene["dashboard_url"]))
+            snapshot = load_snapshot(state, args.team, config)
+            drift = load_verified_drift(snapshot, state) if args.include_drift else None
+            output(render(snapshot, args.format, dashboard_url=config.pr_hygiene["dashboard_url"], drift=drift))
         return 0
     except (UnsafeStatePathError, ConfigError) as exc:
         print(f"dash-roadmap: {exc}", file=sys.stderr)

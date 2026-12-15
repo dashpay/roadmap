@@ -177,7 +177,8 @@ class StateGuard:
         except FileNotFoundError:
             return False
 
-    def read_json(self, target):
+    @contextmanager
+    def open_regular(self, target):
         with self.parent(self.relative(target)) as (parent, name, ancestors):
             check_target(parent, name)
             try:
@@ -189,22 +190,40 @@ class StateGuard:
             try:
                 check_regular(fd)
                 check_ancestry(ancestors)
-                source = os.fdopen(fd, encoding="utf-8")
+                source = os.fdopen(fd, "rb")
             except BaseException:
                 os.close(fd)
                 raise
             with source:
-                return json.load(source)
+                yield source
+
+    def read_bytes(self, target, *, limit=None):
+        with self.open_regular(target) as source:
+            if limit is None:
+                return source.read()
+            if os.fstat(source.fileno()).st_size > limit:
+                raise ValueError(f"State file exceeds {limit} bytes")
+            data = source.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError(f"State file exceeds {limit} bytes")
+            return data
+
+    def read_json(self, target):
+        with self.open_regular(target) as source:
+            return json.load(source)
 
     def write_json(self, target, value):
         data = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        self.write_bytes(target, data.encode("utf-8"))
+
+    def write_bytes(self, target, data):
         with self.parent(self.relative(target), create=True) as (parent, name, ancestors):
             check_ancestry(ancestors)
             check_target(parent, name)
             temporary = f".roadmap-{uuid.uuid4().hex}.tmp"
             fd = os.open(temporary, CREATE, 0o600, dir_fd=parent)
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as destination:
+                with os.fdopen(fd, "wb") as destination:
                     destination.write(data)
                     destination.flush()
                     os.fsync(destination.fileno())

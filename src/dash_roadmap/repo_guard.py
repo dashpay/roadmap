@@ -31,7 +31,8 @@ DRIVE_URL = re.compile(
     rb"\bdrive\.google\.com/(?:drive/(?:u/\d+/)?folders/|open\?id=|file/d/)[A-Za-z0-9_-]{10,}",
     re.IGNORECASE,
 )
-PLACEHOLDER = re.compile(rb"(?:\.\.\.|null|none|placeholder|<[^>]+>|\$\{[^}]+\})", re.IGNORECASE)
+PLACEHOLDER = re.compile(rb"(?:\.\.\.|null|none|placeholder|<[^>]+>|\$\{[^}]+\}|REPLACE_WITH_[A-Z0-9_]+)",
+                         re.IGNORECASE)
 TOKEN = re.compile(
     rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     rb"xox[aboprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|"

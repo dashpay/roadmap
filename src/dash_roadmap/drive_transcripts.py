@@ -1,0 +1,257 @@
+"""Fetch meeting transcripts from a private Google Drive folder into local team state."""
+
+import hashlib
+import json
+import os
+import re
+from pathlib import PurePosixPath
+from urllib.parse import quote, urlencode
+from urllib.request import Request, build_opener
+
+from .local_config import DRIVE_FOLDER_SHAPE
+from .pr_hygiene import RejectRedirects, timestamp
+from .state_guard import UnsafeStatePathError, component
+
+API = "https://www.googleapis.com/drive/v3"
+TIMEOUT = 20
+MAX_BYTES = 10 * 1024 * 1024
+MAX_LIST_BYTES = 8 * 1024 * 1024
+MAX_PAGES = 1000
+CURSOR = "drive-cursor.json"
+TRANSCRIPTS = "transcripts"
+ENV_TOKEN = "DASH_ROADMAP_GOOGLE_ACCESS_TOKEN"
+GOOGLE_DOC = "application/vnd.google-apps.document"
+GOOGLE_APPS = "application/vnd.google-apps."
+TEXT_TYPES = {"text/plain", "text/markdown", "text/x-markdown", "text/vtt", "application/x-subrip"}
+EXTENSIONS = {".vtt", ".srt", ".txt", ".md"}
+FILE_ID = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
+SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
+LIST_FIELDS = "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size)"
+
+
+class DriveError(ValueError):
+    """Google Drive data could not be read completely or safely."""
+
+
+class TooLargeError(DriveError):
+    """A Drive download exceeded the configured byte limit."""
+
+
+def env_token(environ=None):
+    token = (os.environ if environ is None else environ).get(ENV_TOKEN)
+    if not token:
+        raise DriveError(f"Set {ENV_TOKEN} or configure a Google access token provider")
+    if not re.fullmatch(r"[\x21-\x7e]+", token):
+        raise DriveError("The Google access token has an invalid format")
+    return token
+
+
+def http_get(url, headers, limit):
+    request = Request(url, headers=headers)
+    with build_opener(RejectRedirects()).open(request, timeout=TIMEOUT) as response:
+        if response.status != 200:
+            raise DriveError(f"Unexpected Drive HTTP status: {response.status}")
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise TooLargeError(f"Drive response exceeds {limit} bytes")
+    return data
+
+
+def file_id(value):
+    if not isinstance(value, str) or not FILE_ID.fullmatch(value):
+        raise DriveError(f"Invalid Drive file ID: {value!r}")
+    try:
+        return component(value)
+    except UnsafeStatePathError as exc:
+        raise DriveError(f"Invalid Drive file ID: {value!r}") from exc
+
+
+def drive_time(value):
+    try:
+        return timestamp(value)
+    except ValueError as exc:
+        raise DriveError(f"Invalid Drive modifiedTime: {value!r}") from exc
+
+
+def listed_file(row):
+    if not isinstance(row, dict):
+        raise DriveError("Invalid Drive file entry")
+    for key in ("name", "mimeType"):
+        if not isinstance(row.get(key), str):
+            raise DriveError(f"Invalid Drive file {key}")
+    size = row.get("size")
+    if size is not None and not (isinstance(size, str) and size.isdigit()):
+        raise DriveError("Invalid Drive file size")
+    drive_time(row.get("modifiedTime"))
+    return {"id": file_id(row.get("id")), "name": row["name"], "mime_type": row["mimeType"],
+            "modified_time": row["modifiedTime"], "size": None if size is None else int(size)}
+
+
+class DriveClient:
+    def __init__(self, token_provider=env_token, transport=http_get):
+        self.token_provider = token_provider
+        self.transport = transport
+
+    def get(self, path, params, limit):
+        headers = {"Authorization": f"Bearer {self.token_provider()}", "Accept": "*/*"}
+        return self.transport(f"{API}/{path}?{urlencode(params)}", headers, limit)
+
+    def list_folder(self, folder, since=None):
+        """Return every non-trashed child of `folder`, sorted by (modifiedTime, id)."""
+        if not isinstance(folder, str) or not DRIVE_FOLDER_SHAPE.fullmatch(folder):
+            raise DriveError("Invalid Drive folder ID")
+        query = f"'{folder}' in parents and trashed = false"
+        if since is not None:
+            drive_time(since)
+            query += f" and modifiedTime >= '{since}'"
+        params = {"q": query, "fields": LIST_FIELDS, "orderBy": "modifiedTime", "pageSize": 1000,
+                  "supportsAllDrives": "true", "includeItemsFromAllDrives": "true"}
+        files, tokens = {}, set()
+        for _ in range(MAX_PAGES):
+            try:
+                page = json.loads(self.get("files", params, MAX_LIST_BYTES))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise DriveError("Drive returned an invalid file listing") from exc
+            if not isinstance(page, dict) or not isinstance(page.get("files"), list):
+                raise DriveError("Drive returned an invalid file listing")
+            if page.get("incompleteSearch"):
+                raise DriveError("Drive reported an incomplete search; refusing a partial listing")
+            for row in page["files"]:
+                item = listed_file(row)
+                if item["id"] in files:
+                    raise DriveError("Drive listing changed during pagination; retry")
+                files[item["id"]] = item
+            token = page.get("nextPageToken")
+            if token is None:
+                # Drive cannot order by file ID, so the tie-break is applied after a complete read.
+                return sorted(files.values(), key=lambda item: (drive_time(item["modified_time"]), item["id"]))
+            if not isinstance(token, str) or not token or token in tokens:
+                raise DriveError("Drive returned an invalid or repeated page token")
+            tokens.add(token)
+            params["pageToken"] = token
+        raise DriveError(f"Drive listing exceeded {MAX_PAGES} pages")
+
+    def download(self, item):
+        path = f"files/{quote(file_id(item['id']), safe='')}"
+        if item["mime_type"] == GOOGLE_DOC:
+            return self.get(f"{path}/export", {"mimeType": "text/plain"}, MAX_BYTES)
+        return self.get(path, {"alt": "media", "supportsAllDrives": "true"}, MAX_BYTES)
+
+
+def supported(item):
+    if item["mime_type"] == GOOGLE_DOC:
+        return True
+    if item["mime_type"].startswith(GOOGLE_APPS):
+        return False
+    return item["mime_type"] in TEXT_TYPES or PurePosixPath(item["name"].lower()).suffix in EXTENSIONS
+
+
+def normalize(data):
+    """Decode strict UTF-8, drop a byte-order mark, and use LF line endings."""
+    text = data.decode("utf-8-sig")
+    if "\x00" in text:
+        raise UnicodeError("NUL byte in transcript text")
+    return text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+
+
+def empty_cursor(team):
+    return {"schema_version": 1, "team": team, "last_modified_time": None,
+            "seen_ids_at_last_modified": [], "files": {}}
+
+
+def validate_cursor(cursor, team):
+    if (not isinstance(cursor, dict) or type(cursor.get("schema_version")) is not int
+            or cursor["schema_version"] != 1 or cursor.get("team") != team):
+        raise DriveError(f"{CURSOR}: expected schema version 1 for team {team}")
+    if set(cursor) != set(empty_cursor(team)):
+        raise DriveError(f"{CURSOR}: unexpected keys")
+    if cursor["last_modified_time"] is not None:
+        drive_time(cursor["last_modified_time"])
+    seen = cursor["seen_ids_at_last_modified"]
+    if not isinstance(seen, list) or (seen and cursor["last_modified_time"] is None):
+        raise DriveError(f"{CURSOR}: invalid seen IDs")
+    for value in seen:
+        file_id(value)
+    if not isinstance(cursor["files"], dict):
+        raise DriveError(f"{CURSOR}: invalid files map")
+    for key, entry in cursor["files"].items():
+        file_id(key)
+        if (not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str)
+                or not SHA256.fullmatch(entry["sha256"])
+                or entry.get("saved_file") != f"{TRANSCRIPTS}/{key}.txt"):
+            raise DriveError(f"{CURSOR}: invalid entry for {key}")
+        drive_time(entry.get("modified_time"))
+    return cursor
+
+
+def load_cursor(state, team):
+    try:
+        return validate_cursor(state.read_json(CURSOR), team)
+    except FileNotFoundError:
+        return empty_cursor(team)
+
+
+def summary(item, **extra):
+    return {"id": item["id"], "name": item["name"], "mime_type": item["mime_type"],
+            "modified_time": item["modified_time"]} | extra
+
+
+def fetch_transcripts(state, local, client, *, dry_run=False):
+    """Incrementally mirror supported Drive transcripts into `transcripts/<file_id>.txt`."""
+    team = local.team
+    folder = local.require_drive_folder()
+    cursor = load_cursor(state, team)
+    since = cursor["last_modified_time"]
+    watermark = drive_time(since) if since else None
+    seen = set(cursor["seen_ids_at_last_modified"])
+    listing = client.list_folder(folder, since)
+    pending = [item for item in listing
+               if watermark is None or drive_time(item["modified_time"]) > watermark
+               or (drive_time(item["modified_time"]) == watermark and item["id"] not in seen)]
+    report = {"team": team, "dry_run": dry_run, "listed": len(listing),
+              "already_processed": len(listing) - len(pending),
+              "fetched": [], "would_fetch": [], "skipped": []}
+
+    def advance(item):
+        nonlocal since, watermark
+        stamp = drive_time(item["modified_time"])
+        if watermark is None or stamp > watermark:
+            since, watermark = item["modified_time"], stamp
+            seen.clear()
+        seen.add(item["id"])
+
+    changed = False
+    try:
+        for item in pending:
+            if not supported(item):
+                report["skipped"].append(summary(item, reason="unsupported file type"))
+            elif item["size"] is not None and item["size"] > MAX_BYTES:
+                report["skipped"].append(summary(item, reason=f"exceeds {MAX_BYTES} bytes"))
+            elif dry_run:
+                report["would_fetch"].append(summary(item))
+            else:
+                try:
+                    text = normalize(client.download(item))
+                except TooLargeError:
+                    report["skipped"].append(summary(item, reason=f"exceeds {MAX_BYTES} bytes"))
+                except UnicodeError:
+                    report["skipped"].append(summary(item, reason="not UTF-8 text"))
+                else:
+                    saved = f"{TRANSCRIPTS}/{item['id']}.txt"
+                    state.write_bytes(saved, text)
+                    entry = {"name": item["name"], "mime_type": item["mime_type"],
+                             "modified_time": item["modified_time"],
+                             "sha256": hashlib.sha256(text).hexdigest(), "saved_file": saved,
+                             "byte_size": len(text)}
+                    cursor["files"][item["id"]] = entry
+                    report["fetched"].append(summary(item, sha256=entry["sha256"], byte_size=len(text)))
+            if not dry_run:
+                advance(item)
+                changed = True
+    finally:
+        if changed:
+            cursor["last_modified_time"] = since
+            cursor["seen_ids_at_last_modified"] = sorted(seen)
+            state.write_json(CURSOR, cursor)
+    report["last_modified_time"] = cursor["last_modified_time"]
+    return report
