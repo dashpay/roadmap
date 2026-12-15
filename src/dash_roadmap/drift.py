@@ -19,22 +19,24 @@ from urllib.request import Request, build_opener
 
 from .drive_transcripts import (
     CURSOR,
-    FOLDER_KEY,
-    FOLDER_MISMATCH,
     MAX_BYTES,
     SHA256,
     TRANSCRIPTS,
     DriveError,
+    check_source,
     file_id,
     http_status,
     read_cursor,
 )
+from .local_config import source_fingerprint
 from .pr_hygiene import RejectRedirects, isoformat, timestamp
 from .state_guard import UnsafeStatePathError
 
 REPORT = "drift-report.json"
 # Report key recording the Drive folder whose transcripts and cursor the report was verified against.
 REPORT_FOLDER_KEY = "drive_folder_id"
+# Report key recording the transcript-source fingerprint (Drive folder plus calendar filters).
+REPORT_SOURCE_KEY = "source_fingerprint"
 CLASSIFICATIONS = ("on_plan", "slipping", "blocked", "off_plan", "scope_shift")
 LABELS = dict(zip(CLASSIFICATIONS, ("On plan", "Slipping", "Blocked", "Off plan", "Scope shift")))
 FINDING_KEYS = {"classification", "summary", "recommended_action", "citations"}
@@ -68,6 +70,15 @@ class StaleDriftError(DriftError):
 
 class DriftFolderMismatchError(DriftError):
     """Transcripts or the stored report belong to a different Drive folder."""
+
+
+class DriftSourceMismatchError(DriftError):
+    """Transcripts or the stored report belong to a different transcript-source configuration."""
+
+
+def active_fingerprint(folder, fingerprint):
+    """The configured source fingerprint; callers that pass only a folder mean a Drive-only source."""
+    return fingerprint if fingerprint is not None else source_fingerprint(folder, None)
 
 
 class CitationError(ValueError):
@@ -253,16 +264,16 @@ def verify_drift_report(candidate, state, read_transcript, *, now=None):
             "findings": accepted, "rejected_findings": rejected}
 
 
-def active_transcripts(guard, team, folder):
-    """Cursor entries for the configured Drive folder; transcripts outside it are never evidence."""
+def active_transcripts(guard, team, folder, fingerprint=None):
+    """Cursor entries for the configured transcript source; transcripts outside it are never evidence."""
     try:
         cursor = read_cursor(guard, team)
     except DriveError as exc:
         raise DriftError(f"{CURSOR} is invalid") from exc
     if cursor is None:
         return {}
-    if cursor[FOLDER_KEY] != folder:
-        raise DriftFolderMismatchError(FOLDER_MISMATCH)
+    check_source(cursor, folder, active_fingerprint(folder, fingerprint), DriftFolderMismatchError,
+                 DriftSourceMismatchError)
     return cursor["files"]
 
 
@@ -289,8 +300,8 @@ class VerifiedDrift(NamedTuple):
     rejected: int
 
 
-def load_verified_drift(state, guard, folder):
-    """Re-verify the stored drift report against the current snapshot and the active folder's transcripts.
+def load_verified_drift(state, guard, folder, fingerprint=None):
+    """Re-verify the stored drift report against the current snapshot and the active source's transcripts.
 
     Unverifiable data is omitted and summarized as a warning; `rejected` counts findings dropped during
     analysis plus findings that failed re-verification.
@@ -310,8 +321,14 @@ def load_verified_drift(state, guard, folder):
     # Even snapshot-only findings were judged against one folder's meetings, so a folder change voids them.
     if REPORT_FOLDER_KEY not in report or report[REPORT_FOLDER_KEY] != folder:
         return VerifiedDrift([], ["drift report was built from a different Google Drive folder; drift omitted"], 0)
+    fingerprint = active_fingerprint(folder, fingerprint)
+    # A report without a fingerprint predates calendar sources and was built from its Drive folder alone.
+    if report.get(REPORT_SOURCE_KEY, source_fingerprint(folder, None)) != fingerprint:
+        return VerifiedDrift([], ["drift report was built from a different transcript source; drift omitted"], 0)
     try:
-        allowed = active_transcripts(guard, state["team"], folder)
+        allowed = active_transcripts(guard, state["team"], folder, fingerprint)
+    except DriftSourceMismatchError:
+        return VerifiedDrift([], ["transcripts belong to a different transcript source; drift omitted"], 0)
     except DriftError:
         return VerifiedDrift([], ["transcripts belong to a different Google Drive folder; drift omitted"], 0)
     try:
@@ -520,21 +537,29 @@ def read_input_report(guard, path):
         raise DriftError("Input report is not valid JSON") from exc
 
 
-def run_drift(state, guard, *, folder, input_report=None, llm=None, dry_run=False, now=None):
+def run_drift(state, guard, *, folder, fingerprint=None, input_report=None, llm=None, dry_run=False, now=None):
     """Verify a candidate report (from `input_report` or the LLM) and store it unless `dry_run`.
 
-    `folder` is the configured Drive folder; only its fetched transcripts can back citations.
+    `folder` and `fingerprint` describe the configured transcript source (a missing
+    fingerprint means the Drive folder alone); only its fetched transcripts can back citations.
     """
-    allowed = active_transcripts(guard, state["team"], folder)
+    fingerprint = active_fingerprint(folder, fingerprint)
+    allowed = active_transcripts(guard, state["team"], folder, fingerprint)
     if input_report is not None:
         candidate = read_input_report(guard, input_report)
-        # A report that names its folder must name the active one; it is never relabeled as current.
+        # A report that names its source must name the active one; it is never relabeled as current.
         if isinstance(candidate, dict) and REPORT_FOLDER_KEY in candidate and candidate[REPORT_FOLDER_KEY] != folder:
             raise DriftFolderMismatchError("Input report was built from a different Google Drive folder")
+        if isinstance(candidate, dict) and (REPORT_SOURCE_KEY in candidate or REPORT_FOLDER_KEY in candidate):
+            # A folder-bound report without a fingerprint predates calendar sources: it is Drive-only.
+            declared = candidate.get(REPORT_SOURCE_KEY, source_fingerprint(folder, None))
+            if declared != fingerprint:
+                raise DriftSourceMismatchError("Input report was built from a different transcript source")
     else:
         candidate = extract_candidate(state, guard, llm or DataOnlyLLM.from_env(), allowed)
     report = verify_drift_report(candidate, state, transcript_reader(guard, allowed), now=now)
     report[REPORT_FOLDER_KEY] = folder
+    report[REPORT_SOURCE_KEY] = fingerprint
     if not dry_run:
         guard.write_json(REPORT, report)
     return {"team": state["team"], "dry_run": dry_run, "written": not dry_run,

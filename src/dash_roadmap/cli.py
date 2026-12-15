@@ -15,14 +15,18 @@ from .drift import (
     DataOnlyLLM,
     DriftError,
     DriftFolderMismatchError,
+    DriftSourceMismatchError,
     StaleDriftError,
     load_verified_drift,
     run_drift,
 )
 from .drive_transcripts import (
+    CalendarError,
     DriveClient,
     DriveError,
     FolderMismatchError,
+    GoogleCalendarClient,
+    SourceMismatchError,
     TooLargeError,
     fetch_transcripts,
 )
@@ -42,6 +46,8 @@ ERROR_CODES = (
     (LocalConfigError, "local_config_invalid"),
     (ConfigError, "config_invalid"),
     ((FolderMismatchError, DriftFolderMismatchError), "drive_folder_mismatch"),
+    ((SourceMismatchError, DriftSourceMismatchError), "source_mismatch"),
+    (CalendarError, "calendar_api_error"),
     (TooLargeError, "drive_too_large"),
     (DriveError, "drive_error"),
     (StaleDriftError, "drift_stale_snapshot"),
@@ -77,7 +83,8 @@ def parser(bot_safe=False):
         "bootstrap": "Plan canonical Project fields, milestones, and epics",
         "sync": "Write a roadmap snapshot from GitHub and PR Hygiene",
         "digest": "Render a local snapshot",
-        "fetch-transcripts": "Mirror new meeting transcripts from the private Google Drive folder",
+        "fetch-transcripts": "Mirror new meeting transcripts from the private Google Drive folder "
+                             "and Google Docs attached to matching Calendar events",
         "drift": "Verify evidence-grounded drift findings against the local snapshot",
     }.items():
         sub = commands.add_parser(name, help=help_)
@@ -104,7 +111,7 @@ def parser(bot_safe=False):
     options["fetch-transcripts"].add_argument("--dry-run", action="store_true",
                                               help="Count files to fetch without downloading or moving the cursor")
     options["fetch-transcripts"].add_argument("--reset-cursor", action="store_true",
-                                              help="Discard the cursor and fetched-file list, e.g. after a folder change")
+                                              help="Discard the cursor and fetched-file list, e.g. after a source change")
     options["drift"].add_argument("--input-report", metavar="FILE",
                                   help="Verify a candidate JSON report inside the team state directory "
                                        "instead of calling the LLM API")
@@ -214,19 +221,22 @@ def main(argv=None):
             emit(counts if bot_safe else result)
             return EXIT_PARTIAL if counts["status"] == "partial" else 0
         elif args.command == "fetch-transcripts":
-            report = fetch_transcripts(state, load_local(state), DriveClient(), dry_run=args.dry_run,
+            local = load_local(state)
+            calendar = GoogleCalendarClient() if local.calendar is not None else None
+            report = fetch_transcripts(state, local, DriveClient(), calendar_client=calendar, dry_run=args.dry_run,
                                        reset_cursor=args.reset_cursor)
-            # File names are untrusted Drive text, so only counts reach stdout.
+            # File names and event titles are untrusted Google text, so only counts reach stdout.
             emit({"team": report["team"], "status": "ok", "dry_run": report["dry_run"],
                     "listed": report["listed"], "already_processed": report["already_processed"],
                     **{key: len(report[key]) for key in ("fetched", "would_fetch", "skipped")},
+                    **{key: report[key] for key in ("calendar_events", "calendar_docs") if key in report},
                     "last_modified_time": report["last_modified_time"]})
         elif args.command == "drift":
             snapshot = load_snapshot(state, args.team, config)
-            folder = load_local(state).drive_folder
+            local = load_local(state)
             llm = None if args.input_report else DataOnlyLLM.from_env()
-            result = run_drift(snapshot, state, folder=folder, input_report=args.input_report, llm=llm,
-                               dry_run=args.dry_run)
+            result = run_drift(snapshot, state, folder=local.drive_folder, fingerprint=local.source_fingerprint,
+                               input_report=args.input_report, llm=llm, dry_run=args.dry_run)
             # Rejection reasons can quote model output; they stay in drift-report.json.
             rejected = len(result["rejected_findings"])
             emit({"team": result["team"], "status": "rejected_findings" if rejected else "ok",
@@ -237,7 +247,8 @@ def main(argv=None):
                 command.error("--post-slack sends the Slack format")
             snapshot = load_snapshot(state, args.team, config)
             local = load_local(state) if args.include_drift or args.post_slack else None
-            drift = load_verified_drift(snapshot, state, local.drive_folder) if args.include_drift else None
+            drift = (load_verified_drift(snapshot, state, local.drive_folder, local.source_fingerprint)
+                     if args.include_drift else None)
             dashboard = config.pr_hygiene["dashboard_url"]
             if args.summary_only:
                 emit(summary(snapshot, drift))

@@ -9,9 +9,11 @@ from dash_roadmap.drift import (
     CLASSIFICATIONS,
     REPORT,
     REPORT_FOLDER_KEY,
+    REPORT_SOURCE_KEY,
     SYSTEM_PROMPT,
     DataOnlyLLM,
     DriftError,
+    DriftSourceMismatchError,
     StaleDriftError,
     active_transcripts,
     age_hours,
@@ -23,7 +25,8 @@ from dash_roadmap.drift import (
     transcript_reader,
     verify_drift_report,
 )
-from dash_roadmap.drive_transcripts import CURSOR, empty_cursor
+from dash_roadmap.drive_transcripts import CURSOR, SOURCE_KEY, empty_cursor
+from dash_roadmap.local_config import CalendarConfig, source_fingerprint
 from dash_roadmap.state_guard import UnsafeStatePathError
 
 GENERATED = "2026-12-15T10:00:00Z"
@@ -36,6 +39,8 @@ QUOTE = "The PQ wallet PR is waiting on review."
 SHA = hashlib.sha256(TRANSCRIPT.encode()).hexdigest()
 FOLDER = "synthetic-drive-folder-0001"
 OTHER_FOLDER = "synthetic-drive-folder-0002"
+# Keeps a literal binding shape out of this public file.
+FOLDER_KEY = "folder_id"
 
 
 def pr(key, stage, since):
@@ -467,3 +472,113 @@ def test_unsafe_drift_report_path_is_not_swallowed(state, tmp_path, kind):
         target.mkdir()
     with pytest.raises(UnsafeStatePathError):
         load_verified_drift(make_state(), state, FOLDER)
+
+
+CALENDAR_SOURCE = source_fingerprint(None, CalendarConfig(title_patterns=("platform standup",)))
+COMBINED_SOURCE = source_fingerprint(FOLDER, CalendarConfig(title_patterns=("platform standup",)))
+
+
+def seed_source(state_guard, folder, fingerprint):
+    seed(state_guard)
+    cursor = state_guard.read_json(CURSOR)
+    state_guard.write_json(CURSOR, cursor | {FOLDER_KEY: folder, SOURCE_KEY: fingerprint})
+
+
+@pytest.mark.parametrize("folder, fingerprint", [(None, CALENDAR_SOURCE), (FOLDER, COMBINED_SOURCE)])
+def test_report_records_source_fingerprint_and_verifies_calendar_transcripts(state, folder, fingerprint):
+    seed_source(state, folder, fingerprint)
+    state.write_json("candidate.json", candidate(finding(transcript_citation())))
+    result = run_drift(make_state(), state, folder=folder, fingerprint=fingerprint, input_report="candidate.json")
+    assert result["findings"] == 1
+    stored = state.read_json(REPORT)
+    assert stored[REPORT_SOURCE_KEY] == fingerprint and stored[REPORT_FOLDER_KEY] == folder
+    assert load_verified_drift(make_state(), state, folder, fingerprint)[:2] == (stored["findings"], [])
+
+
+def test_drive_only_report_records_the_drive_only_fingerprint(state):
+    seed(state)
+    state.write_json("candidate.json", candidate(finding(snapshot_citation())))
+    run_drift(make_state(), state, folder=FOLDER, input_report="candidate.json")
+    assert state.read_json(REPORT)[REPORT_SOURCE_KEY] == source_fingerprint(FOLDER, None)
+
+
+def test_cursor_from_another_source_is_rejected(state):
+    seed_source(state, None, CALENDAR_SOURCE)
+    other = source_fingerprint(None, CalendarConfig(title_patterns=("weekly sync",)))
+    with pytest.raises(DriftSourceMismatchError, match="different transcript source"):
+        active_transcripts(state, "platform", None, other)
+    state.write_json("candidate.json", candidate(finding(snapshot_citation())))
+    with pytest.raises(DriftSourceMismatchError):
+        run_drift(make_state(), state, folder=None, fingerprint=other, input_report="candidate.json")
+    assert not (state.team_root / REPORT).exists()
+
+
+def test_legacy_cursor_is_rejected_once_a_calendar_is_added(state):
+    seed(state)
+    legacy = state.read_json(CURSOR)
+    del legacy[SOURCE_KEY]
+    state.write_json(CURSOR, legacy)
+    assert set(active_transcripts(state, "platform", FOLDER)) == {TRANSCRIPT_ID}
+    with pytest.raises(DriftSourceMismatchError):
+        active_transcripts(state, "platform", FOLDER, COMBINED_SOURCE)
+
+
+def test_input_report_from_another_source_is_rejected(state):
+    seed_source(state, None, CALENDAR_SOURCE)
+    state.write_json("candidate.json", candidate(finding(snapshot_citation())) | {REPORT_SOURCE_KEY: "0" * 64})
+    with pytest.raises(DriftSourceMismatchError, match="different transcript source"):
+        run_drift(make_state(), state, folder=None, fingerprint=CALENDAR_SOURCE, input_report="candidate.json")
+    assert not (state.team_root / REPORT).exists()
+
+
+def test_stored_report_is_omitted_when_the_source_changes(state):
+    seed_source(state, FOLDER, COMBINED_SOURCE)
+    state.write_json("candidate.json", candidate(finding(snapshot_citation())))
+    run_drift(make_state(), state, folder=FOLDER, fingerprint=COMBINED_SOURCE, input_report="candidate.json")
+    assert load_verified_drift(make_state(), state, FOLDER, source_fingerprint(FOLDER, None)) == (
+        [], ["drift report was built from a different transcript source; drift omitted"], 0)
+    report = state.read_json(REPORT)
+    del report[REPORT_SOURCE_KEY]
+    state.write_json(REPORT, report)
+    # A report without a fingerprint was built from the Drive folder alone.
+    assert load_verified_drift(make_state(), state, FOLDER, COMBINED_SOURCE)[1] == [
+        "drift report was built from a different transcript source; drift omitted"]
+    seed(state)
+    assert load_verified_drift(make_state(), state, FOLDER)[1] == []
+
+
+def test_stored_report_is_omitted_when_transcripts_belong_to_another_source(state):
+    seed_source(state, None, CALENDAR_SOURCE)
+    state.write_json("candidate.json", candidate(finding(snapshot_citation())))
+    run_drift(make_state(), state, folder=None, fingerprint=CALENDAR_SOURCE, input_report="candidate.json")
+    cursor = state.read_json(CURSOR)
+    state.write_json(CURSOR, cursor | {SOURCE_KEY: "0" * 64})
+    assert load_verified_drift(make_state(), state, None, CALENDAR_SOURCE) == (
+        [], ["transcripts belong to a different transcript source; drift omitted"], 0)
+
+
+def test_cli_drift_and_digest_bind_to_the_calendar_source(state, capsys, monkeypatch):
+    monkeypatch.delenv("DASH_ROADMAP_DRIVE_FOLDER_ID", raising=False)
+    monkeypatch.setenv("DASH_ROADMAP_CALENDAR_TITLES", "Platform Standup")
+    seed_source(state, None, CALENDAR_SOURCE)
+    state.write_json("candidate.json", candidate(finding(snapshot_citation(), transcript_citation())))
+    root = str(state.team_root.parent.parent)
+    argv = ["drift", "--team", "platform", "--state-dir", root, "--input-report", "candidate.json", "--bot-safe"]
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == 1
+    assert state.read_json(REPORT)[REPORT_SOURCE_KEY] == CALENDAR_SOURCE
+    monkeypatch.setenv("DASH_ROADMAP_CALENDAR_TITLES", "Weekly sync")
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "error_code": "source_mismatch"}
+
+
+def test_legacy_folder_bound_input_report_is_rejected_after_adding_a_calendar(state):
+    seed_source(state, FOLDER, COMBINED_SOURCE)
+    legacy = candidate(finding(snapshot_citation())) | {REPORT_FOLDER_KEY: FOLDER}
+    state.write_json("candidate.json", legacy)
+    with pytest.raises(DriftSourceMismatchError, match="different transcript source"):
+        run_drift(make_state(), state, folder=FOLDER, fingerprint=COMBINED_SOURCE, input_report="candidate.json")
+    assert not (state.team_root / REPORT).exists()
+    state.write_json("candidate.json", legacy | {REPORT_SOURCE_KEY: COMBINED_SOURCE})
+    assert run_drift(make_state(), state, folder=FOLDER, fingerprint=COMBINED_SOURCE,
+                     input_report="candidate.json")["findings"] == 1

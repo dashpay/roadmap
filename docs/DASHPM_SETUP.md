@@ -6,8 +6,8 @@ the Platform rollout. The bot's rules live in [`skills/dashpm/SOUL.md`](../skill
 and its playbook in [`skills/dashpm/roadmap-ops/SKILL.md`](../skills/dashpm/roadmap-ops/SKILL.md).
 
 Everything in this repository is public. Real Slack channel IDs, Slack user IDs, Google
-Drive folder IDs, tokens, and API keys go only into the private state directory or the
-bot's environment, never into Git.
+Drive folder IDs, Google Calendar IDs, meeting document links, tokens, and API keys go
+only into the private state directory or the bot's environment, never into Git.
 
 ## 1. Create the bot
 
@@ -35,25 +35,69 @@ slack:
   stage: 1                                 # 1, 2, or 3 (see rollout below)
   channel_id: "REPLACE_WITH_SLACK_CHANNEL_ID"
   mention_leads: ["REPLACE_WITH_SLACK_USER_ID"]
-drive:
+drive:                                     # optional when calendar is set
   folder_id: "REPLACE_WITH_DRIVE_FOLDER_ID"
   account_hint: "REPLACE_WITH_WORKSPACE_EMAIL"
+calendar:                                  # optional when drive.folder_id is set
+  calendar_id: "primary"                   # or "REPLACE_WITH_CALENDAR_ID" for a group calendar
+  title_patterns: ["REPLACE_WITH_MEETING_TITLE"]
+  recurring_event_ids: []                  # optional exact recurringEventId allowlist
+  lookback_days: 30                        # 1 to 365
+  docs_api: false                          # true: read every Google Docs tab through the Docs API
 ```
 
-`DASH_ROADMAP_DRIVE_FOLDER_ID` and `DASH_ROADMAP_SLACK_CHANNEL_ID` override the file
-when set. The folder ID is the last path segment of the Drive folder's URL.
+`fetch-transcripts` needs at least one source: `drive.folder_id`, a `calendar` block, or
+both. `DASH_ROADMAP_DRIVE_FOLDER_ID`, `DASH_ROADMAP_SLACK_CHANNEL_ID`,
+`DASH_ROADMAP_CALENDAR_ID`, and `DASH_ROADMAP_CALENDAR_TITLES` (comma-separated title
+patterns) override the file when set. The folder ID is the last path segment of the Drive
+folder's URL.
 
-`drive-cursor.json` is bound to the folder it was built from. After changing the
-folder, `fetch-transcripts` refuses to run until a lead reruns it with
-`--reset-cursor`; transcripts from the previous folder are then ignored by `drift`
-and the digest. `drift-report.json` also records its folder, so the digest omits a
-report built from another folder (with a warning) until `drift` runs again.
+### Calendar attachments (Google Meet with Gemini)
+
+Gemini notes and transcripts are Google Docs in each organizer's own "Meet Recordings"
+folder, so a single shared Drive folder rarely holds all of them. Google Meet attaches each
+document to its Calendar event instead, and the `calendar` source reads it from there:
+
+1. List the event instances of `calendar_id` that started in the last `lookback_days`
+   (`singleEvents=true`, every page).
+2. Keep events whose `recurringEventId` is in `recurring_event_ids` or whose title contains
+   any of `title_patterns` (case-insensitive). At least one filter is required.
+3. Take every attached Google Doc (`fileId`, or the document ID in its `fileUrl`), read its
+   Drive metadata, and download it when it is new or its `modifiedTime` advanced, with the
+   same 10 MiB and UTF-8 checks as the Drive folder.
+
+A document found in both the Drive folder and a Calendar event is fetched once. Attached
+documents that Drive does not report as Google Docs, or that the account cannot read or
+export (HTTP 403 or 404), are skipped, counted, and retried on the next run. With
+`docs_api: true`, Google Docs are read through the Docs API with
+`includeTabsContent=true` so every tab (Gemini's notes and transcript tabs) is kept, each
+under a `# <tab title>` heading; when the Docs API answers 403 or 404, or its response
+exceeds 10 MiB, the Drive plain-text export is used instead.
+
+The Google account behind `DASH_ROADMAP_GOOGLE_ACCESS_TOKEN` must be able to read the team
+calendar and the attached documents (for example, an invitee of the meetings). For the
+`DashPM` bot, record the Google services with
+`orca bot google-setup set --services calendar,files`. To check access by hand without
+mutation rights, use `gog --readonly --enable-commands calendar,drive`.
+
+### Source binding
+
+`drive-cursor.json` is bound to the transcript source it was built from: the Drive folder
+and a `source_fingerprint`, a SHA-256 of the folder ID, the calendar ID, the case-folded
+title patterns, and the recurring event IDs (`lookback_days` and `docs_api` are not part
+of it). After any of those change, `fetch-transcripts` refuses to run
+(`drive_folder_mismatch` when the folder changed, `source_mismatch` otherwise) until a lead
+reruns it with `--reset-cursor`; transcripts from the previous source are then ignored by
+`drift` and the digest. Cursors written before calendar support count as bound to their
+folder alone, so adding a `calendar` block also needs `--reset-cursor`.
+`drift-report.json` records the folder and the fingerprint as well, so the digest omits a
+report built from another source (with a warning) until `drift` runs again.
 
 ## 3. Credentials
 
 | Variable | Used by | Notes |
 | --- | --- | --- |
-| `DASH_ROADMAP_GOOGLE_ACCESS_TOKEN` | `fetch-transcripts` | OAuth access token with the `drive.readonly` scope for an account that can read the transcript folder. Tokens are short-lived; refresh before each run. |
+| `DASH_ROADMAP_GOOGLE_ACCESS_TOKEN` | `fetch-transcripts` | OAuth access token for an account that can read the transcript sources: `drive.readonly`, plus `calendar.readonly` for the `calendar` source and `documents.readonly` for `docs_api: true`. Tokens are short-lived; refresh before each run. |
 | `DASH_ROADMAP_LLM_URL` | `drift` | HTTPS endpoint ending in `/chat/completions` (OpenAI-compatible) or `/v1/messages` (Anthropic). |
 | `DASH_ROADMAP_LLM_API_KEY` | `drift` | Key for a dedicated, isolated LLM API account. |
 | `DASH_ROADMAP_LLM_MODEL` | `drift` | Model name sent with each request. |
@@ -120,7 +164,9 @@ Full digest text and drift details are for humans: read them in Slack, or run
 `digest --include-drift` (optionally `--format markdown`) and
 `drift --input-report <file> --dry-run` in your own terminal.
 `fetch-transcripts --dry-run` counts the files that would be downloaded without changing
-the cursor.
+the cursor (it still lists Calendar events and reads Drive metadata). With a `calendar`
+source, `fetch-transcripts` also prints `calendar_events` (matched events) and
+`calendar_docs` (attached documents outside the Drive folder).
 
 ## 7. Security and isolation boundary
 
