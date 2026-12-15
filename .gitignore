@@ -1,0 +1,24 @@
+# Runtime state, transcripts, and local private bindings MUST NEVER enter git.
+# Dash Roadmap enforces this in code (state_guard.py) as well as CI.
+state/
+transcripts/
+local.yml
+roadmap-state.json
+drive-cursor.json
+drift-report.json
+*.vtt
+*.srt
+.env
+.env.*
+
+# Python / uv / pytest
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+*.egg-info/
+
+# OS / editors
+.DS_Store
