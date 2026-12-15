@@ -20,7 +20,8 @@ and stderr stays empty. Error codes: `unsafe_state_path`,
 `local_config_invalid`, `config_invalid`, `drive_folder_mismatch`,
 `drive_too_large`, `drive_error`, `drift_stale_snapshot`, `drift_error`,
 `slack_error`, `github_incomplete_read`, `state_file_missing`, `git_error`,
-`io_error`, `invalid_data`, `bot_safe_unsupported`.
+`io_error`, `invalid_data`, `bot_safe_unsupported`, `invalid_arguments`
+(exit `2`), `unexpected_error` (exit `1`).
 
 ## Daily flow
 
@@ -28,8 +29,9 @@ and stderr stays empty. Error codes: `unsafe_state_path`,
    `uv run dash-roadmap sync --team platform --bot-safe`
    Exit codes:
    - `0`: complete. Continue.
-   - `3`: partial. The snapshot was written, but some GitHub or PR Hygiene
-     data was incomplete. Continue; the posted digest carries the warning.
+   - `3`: partial. The snapshot was written, but GitHub reads were incomplete
+     or PR Hygiene data was unavailable, stale, expired, mixed, or missing
+     PRs. Continue; the posted digest carries the warning.
    - `1`: failed. No new snapshot was written. **Stop. Do not post to Slack.**
      Report the `error_code` to a lead.
    - `2`: unsafe state path or configuration error. **Stop** and report.

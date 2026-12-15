@@ -505,6 +505,9 @@ def run_drift(state, guard, *, folder, input_report=None, llm=None, dry_run=Fals
     allowed = active_transcripts(guard, state["team"], folder)
     if input_report is not None:
         candidate = read_input_report(guard, input_report)
+        # A report that names its folder must name the active one; it is never relabeled as current.
+        if isinstance(candidate, dict) and REPORT_FOLDER_KEY in candidate and candidate[REPORT_FOLDER_KEY] != folder:
+            raise DriftFolderMismatchError("Input report was built from a different Google Drive folder")
     else:
         candidate = extract_candidate(state, guard, llm or DataOnlyLLM.from_env(), allowed)
     report = verify_drift_report(candidate, state, transcript_reader(guard, allowed), now=now)

@@ -86,7 +86,8 @@ def http_get(url, headers, limit):
                 raise DriveError("Drive response could not be read completely") from None
     except HTTPError as exc:
         raise DriveError(f"Drive HTTP error {http_status(exc)}") from None
-    except OSError:
+    except (OSError, HTTPException):
+        # Covers failures from both open() (e.g. BadStatusLine) and read(); remote text is dropped.
         raise DriveError("Drive request failed") from None
     if len(data) > limit:
         raise TooLargeError(f"Drive response exceeds {limit} bytes")

@@ -205,6 +205,17 @@ def test_input_report_is_verified_and_stored_without_llm(state):
     assert stored[REPORT_FOLDER_KEY] == FOLDER
 
 
+@pytest.mark.parametrize("declared", [OTHER_FOLDER, None])
+def test_input_report_from_another_folder_is_rejected(state, declared):
+    seed(state)
+    state.write_json("candidate.json", candidate(finding(snapshot_citation())) | {REPORT_FOLDER_KEY: declared})
+    with pytest.raises(DriftError, match="different Google Drive folder"):
+        run_drift(make_state(), state, folder=FOLDER, input_report="candidate.json")
+    assert not (state.team_root / REPORT).exists()
+    state.write_json("candidate.json", candidate(finding(snapshot_citation())) | {REPORT_FOLDER_KEY: FOLDER})
+    assert run_drift(make_state(), state, folder=FOLDER, input_report="candidate.json")["findings"] == 1
+
+
 def test_report_without_drive_records_no_folder(state):
     state.write_json("candidate.json", candidate(finding(snapshot_citation())))
     run_drift(make_state(), state, folder=None, input_report="candidate.json")

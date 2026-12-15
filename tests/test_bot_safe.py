@@ -1,5 +1,6 @@
 import json
 from email.message import Message
+from http.client import BadStatusLine
 from io import BytesIO
 from urllib.error import HTTPError, URLError
 
@@ -144,3 +145,76 @@ def test_sync_fatal_failure_exits_one(state, capsys, monkeypatch, error, error_c
     monkeypatch.setattr(cli, "sync", fail)
     code, data = bot_safe(capsys, ["sync", "--team", "platform", "--state-dir", root(state)])
     assert (code, data) == (1, {"ok": False, "error_code": error_code})
+
+
+def test_bad_status_line_from_open_is_a_drive_error(monkeypatch):
+    raising_opener(monkeypatch, drive_transcripts, BadStatusLine(HOSTILE))
+    with pytest.raises(DriveError, match="request failed") as raised:
+        drive_transcripts.http_get("https://www.googleapis.com/drive/v3/files", {}, 10)
+    assert HOSTILE not in str(raised.value)
+
+
+@pytest.mark.parametrize("module, call, error_type", [
+    (drift, lambda: drift.http_post("https://llm.example.invalid/v1/messages", {}, b"{}", 10), drift.DriftError),
+    (slack, lambda: slack.http_post(slack.API, {}, b"{}", 10), slack.SlackError),
+])
+def test_bad_status_line_in_llm_and_slack_clients(monkeypatch, module, call, error_type):
+    raising_opener(monkeypatch, module, BadStatusLine(HOSTILE))
+    with pytest.raises(error_type, match="request failed"):
+        call()
+
+
+def test_bot_safe_cli_reports_bad_status_line_as_fixed_code(state, capsys, monkeypatch):
+    monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
+    monkeypatch.setenv("DASH_ROADMAP_GOOGLE_ACCESS_TOKEN", TOKEN)
+    raising_opener(monkeypatch, drive_transcripts, BadStatusLine(HOSTILE))
+    code, data = bot_safe(capsys, ["fetch-transcripts", "--team", "platform", "--state-dir", root(state)])
+    assert (code, data) == (1, {"ok": False, "error_code": "drive_error"})
+
+
+def test_bot_safe_catches_any_unexpected_exception(state, capsys, monkeypatch):
+    monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
+
+    def explode(*args, **kwargs):
+        raise RuntimeError(HOSTILE)
+
+    monkeypatch.setattr(cli, "fetch_transcripts", explode)
+    code, data = bot_safe(capsys, ["fetch-transcripts", "--team", "platform", "--state-dir", root(state)])
+    assert (code, data) == (1, {"ok": False, "error_code": "unexpected_error"})
+    with pytest.raises(RuntimeError):
+        cli.main(["fetch-transcripts", "--team", "platform", "--state-dir", root(state)])
+
+
+@pytest.mark.parametrize("argv", [
+    ["fetch-transcripts", "--team", "platform", "--unknown-flag"],
+    ["fetch-transcripts"],
+    ["digest", "--team", "platform", "--format", "html"],
+    ["digest", "--team", "platform", "--summary-only", "--post-slack"],
+    ["digest", "--team", "platform", "--post-slack", "--format", "markdown"],
+    ["sync", "--team", "platform", "--apply"],
+])
+def test_bot_safe_argument_errors_are_fixed_json(state, capsys, argv):
+    code, data = bot_safe(capsys, [*argv, "--state-dir", root(state)])
+    assert (code, data) == (2, {"ok": False, "error_code": "invalid_arguments"})
+
+
+def test_argument_errors_without_bot_safe_keep_argparse_behavior(capsys):
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["fetch-transcripts"])
+    assert raised.value.code == 2 and "required" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("hygiene", [
+    {"available": True, "mixed_snapshots": True},
+    {"available": True, "stale_repos": ["dashpay/platform"]},
+    {"available": True, "expired_repos": ["dashpay/platform"]},
+    {"available": True, "missing_prs_count": 2},
+])
+def test_sync_partial_exit_matches_digest_warning_conditions(state, capsys, monkeypatch, hygiene):
+    result = sync_result()
+    result["pr_hygiene"] = {"mixed_snapshots": False, "stale_repos": [], "expired_repos": [],
+                            "missing_prs_count": 0} | hygiene
+    monkeypatch.setattr(cli, "GitHubClient", lambda allow_writes: None)
+    monkeypatch.setattr(cli, "sync", lambda *args, **kwargs: result)
+    code, data = bot_safe(capsys, ["sync", "--team", "platform", "--state-dir", root(state)])
+    assert code == 3 and data["status"] == "partial"

@@ -97,14 +97,16 @@ uv run dash-roadmap digest --team platform --include-drift --post-slack --bot-sa
 `--bot-safe` makes every command print a single JSON object with fixed codes and integer
 counts, keep stderr empty, and report failures only as
 `{"ok": false, "error_code": "<code>"}`. It refuses commands that would print untrusted
-text (plain `digest`, `bootstrap`, `sync --sync-project`).
+text (plain `digest`, `bootstrap`, `sync --sync-project`). Argument errors become
+`invalid_arguments`, and any unexpected failure becomes `unexpected_error`, so no usage
+text or traceback ever reaches the bot.
 
 | Exit code | Meaning | Bot action |
 | --- | --- | --- |
 | `0` | Success | Continue. |
-| `3` | `sync` wrote a snapshot, but GitHub or PR Hygiene data was incomplete | Continue; the digest carries the warning. |
+| `3` | `sync` wrote a snapshot, but GitHub reads were incomplete or PR Hygiene data was unavailable, stale, expired, mixed, or missing PRs | Continue; the digest carries the warning. |
 | `1` | Failure; `sync` wrote no new snapshot | Stop. Do not post to Slack. Report the `error_code`. |
-| `2` | Unsafe state path, invalid configuration, or unsupported `--bot-safe` command | Stop and report the `error_code`. |
+| `2` | Unsafe state path, invalid configuration or arguments, or unsupported `--bot-safe` command | Stop and report the `error_code`. |
 
 `--summary-only` prints `team`, `status`, `open_prs`, `linked_prs`, `unmapped_prs`,
 `unknown_prs`, `epics_done`, `epics_total`, `drift_verified_count`,

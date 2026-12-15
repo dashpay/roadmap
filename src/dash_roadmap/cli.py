@@ -58,8 +58,19 @@ def error_code(exc):
     return next((code for kind, code in ERROR_CODES if isinstance(exc, kind)), "invalid_data")
 
 
-def parser():
-    command = argparse.ArgumentParser(prog="dash-roadmap")
+class InvalidArgumentsError(Exception):
+    """Argument parsing failed in `--bot-safe` mode."""
+
+
+class BotSafeParser(argparse.ArgumentParser):
+    """Raises instead of printing usage to stderr; subparsers inherit this class."""
+
+    def error(self, message):
+        raise InvalidArgumentsError()
+
+
+def parser(bot_safe=False):
+    command = (BotSafeParser if bot_safe else argparse.ArgumentParser)(prog="dash-roadmap")
     commands = command.add_subparsers(dest="command", required=True)
     options = {}
     for name, help_ in {
@@ -139,15 +150,24 @@ def bot_safe_supported(args):
 
 
 def sync_summary(result):
-    partial = bool(result["github_read_errors"]) or not result["pr_hygiene"]["available"]
+    hygiene = result["pr_hygiene"]
+    # Mirrors the digest's freshness warning conditions.
+    partial = bool(result["github_read_errors"] or not hygiene.get("available") or hygiene.get("mixed_snapshots")
+                   or hygiene.get("stale_repos") or hygiene.get("expired_repos")
+                   or (hygiene.get("missing_prs_count") or 0) > 0)
     return {"team": result["team"], "status": "partial" if partial else "complete",
             **{key: result[key] for key in ("open_prs", "linked_prs", "unmapped_prs", "unknown_prs", "epics")},
             "github_read_errors": len(result["github_read_errors"])}
 
 
 def main(argv=None):
-    command = parser()
-    args = command.parse_args(argv)
+    raw = sys.argv[1:] if argv is None else list(argv)
+    command = parser(bot_safe="--bot-safe" in raw)
+    try:
+        args = command.parse_args(raw)
+    except InvalidArgumentsError:
+        output({"ok": False, "error_code": "invalid_arguments"})
+        return 2
     bot_safe = getattr(args, "bot_safe", False)
 
     def emit(result):
@@ -230,8 +250,17 @@ def main(argv=None):
         return 0
     except (UnsafeStatePathError, ConfigError) as exc:
         return fail(exc, 2)
+    except InvalidArgumentsError:
+        output({"ok": False, "error_code": "invalid_arguments"})
+        return 2
     except (IncompleteReadError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         return fail(exc, 1)
+    except Exception:
+        if not bot_safe:
+            raise
+        # Never let a traceback (which may quote remote data) reach a bot.
+        output({"ok": False, "error_code": "unexpected_error"})
+        return 1
 
 
 if __name__ == "__main__":
