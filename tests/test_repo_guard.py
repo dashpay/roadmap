@@ -2,6 +2,7 @@
 import os
 import subprocess
 from pathlib import Path
+from time import perf_counter
 
 import pytest
 
@@ -57,10 +58,23 @@ def test_private_bindings_email_and_tokens():
     assert list(content_violations("file", b"ghp_" + b"a" * 30)) == ["credential pattern"]
 
 
+def test_email_scan_is_fast_on_long_ascii_runs():
+    data = b"a" * 65_536
+    start = perf_counter()
+    assert list(content_violations("file.txt", data)) == []
+    assert perf_counter() - start < 1
+
+
 @pytest.mark.parametrize("prefix", [b"", b"u/0/"])
 def test_private_drive_folder_links(prefix):
     url = b"https://drive.google.com/drive/" + prefix + b"folders/" + b"fixture_drive_folder"
     assert list(content_violations("README.md", url)) == ["Drive folder binding"]
+
+
+@pytest.mark.parametrize("path", [b"open?id=", b"file/d/"])
+def test_private_drive_file_links(path):
+    link = b"https://drive.google.com/" + path + b"fixture_drive_file"
+    assert list(content_violations("README.md", link)) == ["Drive folder binding"]
 
 
 @pytest.mark.parametrize("key", [b"folder_id", b"drive_folder_id"])
@@ -72,6 +86,16 @@ def test_multiline_drive_bindings(key, style):
     ]
     assert list(content_violations("config.yml", field + b"    ...\r\n")) == []
     assert list(content_violations("config.yml", field + b"  unrelated: value\r\n")) == []
+
+
+@pytest.mark.parametrize("gap", [b" ", b"   "])
+def test_drive_id_in_yaml_sequence_item(gap):
+    field = b"drive:\n  -" + gap + b"folder_id:\n"
+    key_indent = b" " * (3 + len(gap))
+    assert list(content_violations("config.yml", field + key_indent + b"  fixture_drive_folder\n")) == [
+        "Drive folder binding",
+    ]
+    assert list(content_violations("config.yml", field + key_indent + b"name: harmless\n")) == []
 
 
 @pytest.mark.parametrize("name", ["x/a.sqlite3", "x/.env.production", "state/path", "x/history/a",
@@ -124,3 +148,20 @@ def test_pre_push_sees_leaks_in_intermediate_outgoing_commits(repo):
     refs = [f"refs/heads/master {link_tip} refs/heads/feature {'0' * 40}\n"]
     assert scan("pre-push", str(remote), refs) == [(path.name, "email address"), (path.name, "symlink")]
     assert scan("pre-push", str(remote), [f"(delete) {'0' * 40} refs/heads/master {base}\n"]) == []
+
+
+def test_all_scan_modes_use_the_git_root_from_subdirectories(repo, monkeypatch):
+    remote = repo.parent / "remote.git"
+    git("init", "--bare", str(remote))
+    (repo / "nested").mkdir()
+    (repo / "nested" / "safe.txt").write_text("safe")
+    base = commit("Safe baseline", "nested/safe.txt")
+    git("push", "../remote.git", "master")
+    (repo / "root.txt").write_text("fixture" + "@" + "example.invalid")
+    tip = commit("Leak at the root", "root.txt")
+    (repo / "root.txt").write_text("second" + "@" + "example.invalid")
+    git("add", "--", "root.txt")
+    refs = [f"refs/heads/master {tip} refs/heads/master {base}\n"]
+    expected = [("root.txt", "email address")]
+    monkeypatch.chdir(repo / "nested")
+    assert scan("staged") == scan("tracked") == scan("pre-push", "../remote.git", refs) == expected

@@ -122,6 +122,22 @@ def test_refuses_enclosing_git_tree_and_reports_exit_code(tmp_path):
     assert not (base / "nested").exists()
 
 
+@pytest.mark.parametrize("relative_alias", [False, True])
+def test_refuses_configured_git_work_tree_without_git_marker(tmp_path, monkeypatch, relative_alias):
+    base = tmp_path.resolve()
+    worktree = base / "worktree"
+    worktree.mkdir()
+    if relative_alias:
+        (base / "alias").symlink_to(worktree, target_is_directory=True)
+    monkeypatch.chdir(base)
+    monkeypatch.setenv("GIT_WORK_TREE", "alias" if relative_alias else str(worktree))
+    root = worktree / "runtime"
+    with pytest.raises(UnsafeStatePathError, match="GIT_WORK_TREE"):
+        StateGuard(root, "platform").write_json("data.json", {"safe": False})
+    assert not root.exists()
+    StateGuard(base / "outside", "platform").write_json("data.json", {"safe": True})
+
+
 def test_refuses_bare_git_tree(tmp_path):
     for name in ("refs", "objects"):
         (tmp_path / name).mkdir()

@@ -33,7 +33,10 @@ def timestamp(value):
     if not match:
         raise ValueError("Expected an ISO timestamp with timezone")
     precision = (match[1] or "").ljust(9, "0")
-    return datetime.fromisoformat(value).astimezone(UTC), precision[6:]
+    try:
+        return datetime.fromisoformat(value).astimezone(UTC), precision[6:]
+    except OverflowError as exc:
+        raise ValueError("Timestamp is out of range in UTC") from exc
 
 
 def isoformat(time):

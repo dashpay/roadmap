@@ -43,7 +43,24 @@ def state_root_path(value):
     return path
 
 
-def check_git(fd):
+def git_worktree_stat(target_parent):
+    configured = os.environ.get("GIT_WORK_TREE")
+    if configured is None:
+        return None
+    try:
+        worktree = Path(configured).resolve()
+        if target_parent.is_relative_to(worktree):
+            raise UnsafeStatePathError("Runtime state cannot be inside GIT_WORK_TREE")
+        return worktree.stat()
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError) as exc:
+        raise UnsafeStatePathError("Cannot safely resolve GIT_WORK_TREE") from exc
+
+
+def check_git(fd, worktree=None):
+    if worktree is not None and os.path.samestat(os.fstat(fd), worktree):
+        raise UnsafeStatePathError("Runtime state cannot be inside GIT_WORK_TREE")
     try:
         os.stat(".git", dir_fd=fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -108,6 +125,7 @@ class StateGuard:
 
     @contextmanager
     def parent(self, parts, *, create=False):
+        worktree = git_worktree_stat(self.team_root.joinpath(*parts[:-1]))
         with ExitStack() as handles:
             def hold(fd):
                 handles.callback(os.close, fd)
@@ -116,7 +134,7 @@ class StateGuard:
             try:
                 fd = hold(os.open("/", DIRECTORY))
                 ancestors = [(fd, None, None)]
-                check_git(fd)
+                check_git(fd, worktree)
                 for name in (*self.team_root.parts[1:], *parts[:-1]):
                     try:
                         child = os.open(name, DIRECTORY, dir_fd=fd)
@@ -131,7 +149,7 @@ class StateGuard:
                         child = os.open(name, DIRECTORY, dir_fd=fd)
                     ancestors.append((hold(child), fd, name))
                     fd = child
-                    check_git(fd)
+                    check_git(fd, worktree)
             except FileNotFoundError:
                 raise
             except OSError as exc:
@@ -144,6 +162,20 @@ class StateGuard:
                 pass
         except FileNotFoundError:
             pass
+
+    def same_file(self, first, second):
+        first_parts, second_parts = self.relative(first), self.relative(second)
+        if first_parts == second_parts:
+            return True
+        try:
+            with self.parent(first_parts) as (first_dir, first_name, _):
+                with self.parent(second_parts) as (second_dir, second_name, _):
+                    return os.path.samestat(
+                        os.stat(first_name, dir_fd=first_dir, follow_symlinks=False),
+                        os.stat(second_name, dir_fd=second_dir, follow_symlinks=False),
+                    )
+        except FileNotFoundError:
+            return False
 
     def read_json(self, target):
         with self.parent(self.relative(target)) as (parent, name, ancestors):

@@ -35,6 +35,14 @@ def test_age_applies_to_all_three_endpoints(platform, name):
     assert "outside the allowed age" in snapshot.error
 
 
+@pytest.mark.parametrize("stamp", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"])
+def test_out_of_range_utc_timestamp_invalidates_snapshot(platform, stamp):
+    feed = make_feed(platform)
+    feed["people"]["generated_at"] = stamp
+    snapshot = read(platform, feed)
+    assert not snapshot.available and snapshot.error == "/people: ValueError"
+
+
 def test_rejects_per_repo_old_data_even_when_stale_false(platform):
     feed = make_feed(platform)
     feed["repos"]["repos"][0]["data_as_of"] = EXPIRED

@@ -249,6 +249,9 @@ def bootstrap(config, state, client, *, apply=False, reviewed_path=None, write_p
         write_plan = "/".join(parts)
 
     with state.bootstrap_lock():
+        if reviewed_path and write_plan:
+            require(not state.same_file(reviewed_path, write_plan),
+                    "--archive-plan and --write-archive-plan must use different files")
         project = client.project(github["org"], github["project_number"])
         project_id = project["id"]
         fields = named_fields(client.fields(project_id))
@@ -267,6 +270,10 @@ def bootstrap(config, state, client, *, apply=False, reviewed_path=None, write_p
         for key, epic in config.epics.items():
             issue = existing.get(key)
             if issue and issue["id"] in attached:
+                continue
+            if issue and apply and any(item["project"]["id"] == project_id
+                                       for item in client.issue_project_items(issue["id"])):
+                warnings.append(f"Skipping {key}: already attached since planning")
                 continue
             epic_actions.append({
                 "action": "attach" if issue else "create_and_attach", "key": key,
@@ -335,9 +342,6 @@ def bootstrap(config, state, client, *, apply=False, reviewed_path=None, write_p
                 if native_id:
                     details["issueTypeId"] = native_id
                 issue = client.create_issue(details)
-            elif any(item["project"]["id"] == project_id for item in client.issue_project_items(issue["id"])):
-                warnings.append(f"Skipping {key}: already attached since planning")
-                continue
             response = client.mutate("addProjectV2ItemById", {"projectId": project_id, "contentId": issue["id"]},
                                      "item { id }")
             seed_fields(client, config, project_id, scope(response, "item")["id"], fields, epic)

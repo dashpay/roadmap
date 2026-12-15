@@ -15,6 +15,10 @@ git config core.hooksPath .githooks
 gh auth status
 ```
 
+Use the GitHub CLI scope `read:project` for read-only Project queries, including
+`bootstrap` dry runs and `sync`. Project writes with `--apply` require the
+`project` scope. [GitHub Projects API authentication](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects#authentication)
+
 The hooks scan staged blobs and outgoing commit trees. CI also scans all
 tracked Git index blobs and runs lint and tests.
 

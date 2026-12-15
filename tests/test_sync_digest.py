@@ -219,6 +219,19 @@ def test_missing_pr_only_invalidates_its_authors_lateness(platform, state):
                for action in snapshot["recommended_actions"])
 
 
+def test_recommendation_actors_have_stable_order_for_equal_casefold_logins(platform, state):
+    github, feed = GitHub(platform), make_feed(platform)
+    github.repo_reads[PRIMARY] = [live_pr(PRIMARY, 6807)]
+    feed["prs"]["prs"] = [hygiene_pr(PRIMARY, 6807) | {
+        "lateness": "late", "objectors": ["abc", "ABC", "Abc", "ABc"],
+        "asks": [{"area": "review", "approvers": ["aBc", "aBC", "abC", "AbC"]}],
+    }]
+    read(platform, state, github, feed)
+    action = next(row for row in state.read_json("roadmap-state.json")["recommended_actions"]
+                  if row["kind"] == "late_blocking_pr")
+    assert action["actors"] == ["ABC", "ABc", "AbC", "Abc", "aBC", "aBc", "abC", "abc"]
+
+
 @pytest.mark.parametrize("incomplete_github", [False, True])
 def test_unmapped_recommendation_depends_on_github_not_hygiene(platform, state, incomplete_github):
     github, feed = GitHub(platform), make_feed(platform)

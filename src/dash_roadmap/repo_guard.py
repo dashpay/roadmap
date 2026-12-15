@@ -1,6 +1,7 @@
 
 """Scan Git objects so the guard sees the exact bytes Git would publish."""
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -14,17 +15,22 @@ FORBIDDEN_FILES = (
 )
 SLACK_ID = re.compile(rb"\b[CGU](?=[A-Z0-9]*[0-9])[A-Z0-9]{8,}\b")
 SLACK_FIXTURES = {"tests/fixtures/synthetic-slack-ids.txt"}
-EMAIL = re.compile(rb"[A-Za-z0-9.!#$%&'*+/=?^_\x60{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+EMAIL_LOCAL = rb"[A-Za-z0-9.!#$%&'*+/=?^_\x60{|}~-]"
+EMAIL = re.compile(rb"(?<!" + EMAIL_LOCAL + rb")" + EMAIL_LOCAL + rb"+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 DRIVE = re.compile(
     rb"""(?im)(?<![\w-])(?:drive_folder_id|folder_id)["']?[ \t]*[:=][ \t]*"""
     rb"""(?:"([^"\r\n]*)"|'([^'\r\n]*)'|((?!>[1-9+-]*[ \t]*(?:#|\r?$))[A-Za-z0-9_.<>{}\x24-]+))"""
 )
+# Sequence values are indented beyond the key, including the dash and its following space.
 DRIVE_MULTILINE = re.compile(
-    rb"""(?im)^(?P<indent> *)["']?(?:drive_folder_id|folder_id)["']?[ \t]*:[ \t]*"""
+    rb"""(?im)^(?P<indent> *)(?:-(?P<gap> +))?["']?(?:drive_folder_id|folder_id)["']?[ \t]*:[ \t]*"""
     rb"""(?:[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*)?(?:#[^\r\n]*)?\r?\n"""
-    rb"""(?P<value>(?:(?P=indent) +[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)+)"""
+    rb"""(?P<value>(?:(?P=indent)(?(gap)[ ](?P=gap)) +[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)+)"""
 )
-DRIVE_URL = re.compile(rb"\bdrive\.google\.com/drive/(?:u/\d+/)?folders/[A-Za-z0-9_-]{10,}", re.IGNORECASE)
+DRIVE_URL = re.compile(
+    rb"\bdrive\.google\.com/(?:drive/(?:u/\d+/)?folders/|open\?id=|file/d/)[A-Za-z0-9_-]{10,}",
+    re.IGNORECASE,
+)
 PLACEHOLDER = re.compile(rb"(?:\.\.\.|null|none|placeholder|<[^>]+>|\$\{[^}]+\})", re.IGNORECASE)
 TOKEN = re.compile(
     rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -56,7 +62,7 @@ def parse_entries(output, *, index=False):
         yield Entry(path.decode("utf-8", errors="surrogateescape"), mode, second if index else third)
 
 
-def outgoing_commits(remote, rows):
+def outgoing_commits(root, remote, rows):
     tips, known = set(), set()
     for row in rows:
         _, tip, _, previous = row.split()
@@ -69,31 +75,31 @@ def outgoing_commits(remote, rows):
     if not tips:
         return []
     # Query the server rather than trusting possibly stale remote-tracking refs.
-    for row in git("ls-remote", "--", remote).decode("ascii", errors="surrogateescape").splitlines():
+    for row in git("-C", root, "ls-remote", "--", remote).decode("ascii", errors="surrogateescape").splitlines():
         oid = row.split("\t", 1)[0]
         if not OID.fullmatch(oid):
             raise ValueError("Invalid remote object ID")
         known.add(oid)
     for tip in tips:
-        git("rev-parse", "--verify", f"{tip}^{{commit}}")
+        git("-C", root, "rev-parse", "--verify", f"{tip}^{{commit}}")
     references = sorted(tips) + [f"^{oid}" for oid in sorted(known)]
     # Unknown remote objects are ignored, which conservatively scans more history.
-    return git("rev-list", "--ignore-missing", "--stdin",
+    return git("-C", root, "rev-list", "--ignore-missing", "--stdin",
                input=("\n".join(references) + "\n").encode()).decode().splitlines()
 
 
-def entries(mode, remote=None, rows=()):
+def entries(root, mode, remote=None, rows=()):
     if mode == "staged":
-        paths = set(git("diff", "--cached", "--no-renames", "--diff-filter=ACMTUXB",
+        paths = set(git("-C", root, "diff", "--cached", "--no-renames", "--diff-filter=ACMTUXB",
                         "--name-only", "-z").split(b"\0"))
-        for item in parse_entries(git("ls-files", "--stage", "-z"), index=True):
+        for item in parse_entries(git("-C", root, "ls-files", "--stage", "-z"), index=True):
             if item.path.encode("utf-8", errors="surrogateescape") in paths:
                 yield item
     elif mode == "tracked":
-        yield from parse_entries(git("ls-files", "--stage", "-z"), index=True)
+        yield from parse_entries(git("-C", root, "ls-files", "--stage", "-z"), index=True)
     else:
-        for commit in outgoing_commits(remote or "origin", rows):
-            yield from parse_entries(git("ls-tree", "-r", "-z", commit))
+        for commit in outgoing_commits(root, remote or "origin", rows):
+            yield from parse_entries(git("-C", root, "ls-tree", "-r", "-z", commit))
 
 
 def has_drive_binding(data):
@@ -126,8 +132,9 @@ def content_violations(path, data):
 
 
 def scan(mode, remote=None, rows=()):
+    root = os.fsdecode(git("rev-parse", "--show-toplevel").removesuffix(b"\n"))
     violations, seen = set(), set()
-    for entry in entries(mode, remote, rows):
+    for entry in entries(root, mode, remote, rows):
         if entry in seen:
             continue
         seen.add(entry)
@@ -140,6 +147,6 @@ def scan(mode, remote=None, rows=()):
         if entry.mode == "120000":
             violations.add((entry.path, "symlink"))
         elif entry.mode.startswith("100"):
-            data = git("cat-file", "blob", entry.oid)
+            data = git("-C", root, "cat-file", "blob", entry.oid)
             violations.update((entry.path, reason) for reason in content_violations(entry.path, data))
     return sorted(violations)

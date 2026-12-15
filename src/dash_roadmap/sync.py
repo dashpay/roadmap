@@ -224,8 +224,9 @@ def recommendations(config, epics, owners, unmapped, github_prs, github_complete
     actions = []
 
     def add(kind, priority, summary, *, epic_key=None, pr_keys=(), actors=()):
+        ordered_actors = sorted(set(actors), key=lambda actor: (actor.casefold(), actor))
         actions.append({"kind": kind, "priority": priority, "summary": summary, "epic_key": epic_key,
-                        "pr_keys": list(pr_keys), "actors": sorted(set(actors), key=str.casefold)})
+                        "pr_keys": list(pr_keys), "actors": ordered_actors})
 
     for epic in epics:
         gate = config.gates.get(epic["gate"], {})

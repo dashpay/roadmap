@@ -128,6 +128,22 @@ def test_dry_run_plans_exact_drafts_and_epics_without_mutations(small_platform, 
     assert state.read_json("backups/review.json")["archive_item_ids"] == plan["archive_candidates"]
 
 
+@pytest.mark.parametrize("absolute", [False, True])
+def test_archive_dump_cannot_overwrite_reviewed_plan(small_platform, state, absolute):
+    board = Board(small_platform)
+    epic = issue("5.2/pq-identity-keys")
+    board.issue_rows = [epic]
+    board.items = [item(epic["id"]), draft("unreviewed")]
+    path = "backups/review.json"
+    reviewed = {"schema_version": 1, "team": "platform", "project_id": "project", "archive_item_ids": []}
+    state.write_json(path, reviewed)
+    with pytest.raises(IncompleteReadError, match="different files"):
+        bootstrap(small_platform, state, board, apply=True,
+                  reviewed_path=state.team_root / path if absolute else path, write_plan="review.json")
+    assert state.read_json(path) == reviewed
+    assert board.mutations == []
+
+
 def test_archive_only_reviewed_and_recheck_immediately_before_mutation(small_platform, state):
     board = Board(small_platform)
     epic = issue("5.2/pq-identity-keys")
@@ -178,6 +194,25 @@ def test_detects_concurrently_attached_epic_and_preserves_its_fields(small_platf
     board.concurrent_attachments[epic["id"]] = [{"project": {"id": "project"}}]
     plan = bootstrap(small_platform, state, board, apply=True)
     assert "already attached since planning" in plan["warnings"][0]
+    assert board.mutations == []
+
+
+def test_incomplete_epic_membership_aborts_before_field_creation(small_platform, state):
+    class IncompleteMembership(Board):
+        def issue_project_items(self, issue_id):
+            raise IncompleteReadError("Incomplete issue project items")
+
+        def mutate(self, name, details, selection):
+            if name == "createProjectV2Field":
+                self.project_fields.append(summary)
+            return super().mutate(name, details, selection)
+
+    board = IncompleteMembership(small_platform)
+    board.issue_rows = [issue("5.2/pq-identity-keys")]
+    summary = next(field for field in board.project_fields if field["id"] == "pr_hygiene_summary")
+    board.project_fields.remove(summary)
+    with pytest.raises(IncompleteReadError, match="Incomplete issue project items"):
+        bootstrap(small_platform, state, board, apply=True)
     assert board.mutations == []
 
 
