@@ -11,14 +11,51 @@ from pathlib import Path
 from .bootstrap import bootstrap
 from .config import ConfigError, load_team
 from .digest import render, summary
-from .drift import DataOnlyLLM, load_verified_drift, run_drift
-from .drive_transcripts import DriveClient, fetch_transcripts
+from .drift import (
+    DataOnlyLLM,
+    DriftError,
+    DriftFolderMismatchError,
+    StaleDriftError,
+    load_verified_drift,
+    run_drift,
+)
+from .drive_transcripts import (
+    DriveClient,
+    DriveError,
+    FolderMismatchError,
+    TooLargeError,
+    fetch_transcripts,
+)
 from .github_client import GitHubClient, IncompleteReadError
-from .local_config import load_local
+from .local_config import LocalConfigError, load_local
 from .repo_guard import scan
-from .slack import post_digest, slack_token
+from .slack import SlackError, post_digest, slack_token
 from .state_guard import StateGuard, UnsafeStatePathError
 from .sync import sync
+
+# Exit codes: 0 success, 1 failure (no new snapshot for sync), 2 unsafe state path or configuration,
+# 3 sync completed and wrote a snapshot but some GitHub or PR Hygiene data was incomplete.
+EXIT_PARTIAL = 3
+# Ordered most specific first; `--bot-safe` reports only these codes.
+ERROR_CODES = (
+    (UnsafeStatePathError, "unsafe_state_path"),
+    (LocalConfigError, "local_config_invalid"),
+    (ConfigError, "config_invalid"),
+    ((FolderMismatchError, DriftFolderMismatchError), "drive_folder_mismatch"),
+    (TooLargeError, "drive_too_large"),
+    (DriveError, "drive_error"),
+    (StaleDriftError, "drift_stale_snapshot"),
+    (DriftError, "drift_error"),
+    (SlackError, "slack_error"),
+    (IncompleteReadError, "github_incomplete_read"),
+    (FileNotFoundError, "state_file_missing"),
+    (subprocess.CalledProcessError, "git_error"),
+    (OSError, "io_error"),
+)
+
+
+def error_code(exc):
+    return next((code for kind, code in ERROR_CODES if isinstance(exc, kind)), "invalid_data")
 
 
 def parser():
@@ -35,6 +72,8 @@ def parser():
         sub = commands.add_parser(name, help=help_)
         sub.add_argument("--team", required=True)
         sub.add_argument("--state-dir", default=os.environ.get("DASH_ROADMAP_STATE_DIR", "~/.dash-roadmap"))
+        sub.add_argument("--bot-safe", action="store_true",
+                         help="Print only fixed status/error codes and integer counts; keep stderr empty")
         options[name] = sub
     for name in ("bootstrap", "sync"):
         options[name].add_argument("--apply", action="store_true", help="Enable the requested GitHub mutations")
@@ -91,9 +130,39 @@ def output(result):
     print(result if isinstance(result, str) else json.dumps(result, ensure_ascii=True, indent=2))
 
 
+def bot_safe_supported(args):
+    if args.command == "digest":
+        return args.summary_only or args.post_slack
+    if args.command == "sync":
+        return not args.sync_project
+    return args.command in {"fetch-transcripts", "drift"}
+
+
+def sync_summary(result):
+    partial = bool(result["github_read_errors"]) or not result["pr_hygiene"]["available"]
+    return {"team": result["team"], "status": "partial" if partial else "complete",
+            **{key: result[key] for key in ("open_prs", "linked_prs", "unmapped_prs", "unknown_prs", "epics")},
+            "github_read_errors": len(result["github_read_errors"])}
+
+
 def main(argv=None):
     command = parser()
     args = command.parse_args(argv)
+    bot_safe = getattr(args, "bot_safe", False)
+
+    def emit(result):
+        output({"ok": True, **result} if bot_safe else result)
+
+    def fail(exc, code):
+        if bot_safe:
+            output({"ok": False, "error_code": error_code(exc)})
+        else:
+            print(f"dash-roadmap: {exc}", file=sys.stderr)
+        return code
+
+    if bot_safe and not bot_safe_supported(args):
+        output({"ok": False, "error_code": "bot_safe_unsupported"})
+        return 2
     try:
         if args.command == "check-repo":
             if len(args.remote) > 2 or (args.remote and args.mode != "pre-push"):
@@ -121,13 +190,14 @@ def main(argv=None):
                 command.error("sync --apply requires --sync-project")
             result = sync(config, state, GitHubClient(allow_writes=args.apply),
                           sync_project=args.sync_project, apply=args.apply)
-            output(result)
-            return int(bool(result["github_read_errors"]))
+            counts = sync_summary(result)
+            emit(counts if bot_safe else result)
+            return EXIT_PARTIAL if counts["status"] == "partial" else 0
         elif args.command == "fetch-transcripts":
             report = fetch_transcripts(state, load_local(state), DriveClient(), dry_run=args.dry_run,
                                        reset_cursor=args.reset_cursor)
             # File names are untrusted Drive text, so only counts reach stdout.
-            output({"team": report["team"], "status": "ok", "dry_run": report["dry_run"],
+            emit({"team": report["team"], "status": "ok", "dry_run": report["dry_run"],
                     "listed": report["listed"], "already_processed": report["already_processed"],
                     **{key: len(report[key]) for key in ("fetched", "would_fetch", "skipped")},
                     "last_modified_time": report["last_modified_time"]})
@@ -139,7 +209,7 @@ def main(argv=None):
                                dry_run=args.dry_run)
             # Rejection reasons can quote model output; they stay in drift-report.json.
             rejected = len(result["rejected_findings"])
-            output({"team": result["team"], "status": "rejected_findings" if rejected else "ok",
+            emit({"team": result["team"], "status": "rejected_findings" if rejected else "ok",
                     "dry_run": result["dry_run"], "written": result["written"],
                     "findings": result["findings"], "rejected_findings": rejected})
         else:
@@ -150,20 +220,18 @@ def main(argv=None):
             drift = load_verified_drift(snapshot, state, local.drive_folder) if args.include_drift else None
             dashboard = config.pr_hygiene["dashboard_url"]
             if args.summary_only:
-                output(summary(snapshot, drift))
+                emit(summary(snapshot, drift))
             elif args.post_slack:
                 channel = local.require_slack_channel()
                 payload = render(snapshot, "json", dashboard_url=dashboard, drift=drift)
-                output(post_digest(payload, channel, slack_token()))
+                emit(post_digest(payload, channel, slack_token()))
             else:
                 output(render(snapshot, args.format, dashboard_url=dashboard, drift=drift))
         return 0
     except (UnsafeStatePathError, ConfigError) as exc:
-        print(f"dash-roadmap: {exc}", file=sys.stderr)
-        return 2
+        return fail(exc, 2)
     except (IncompleteReadError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
-        print(f"dash-roadmap: {exc}", file=sys.stderr)
-        return 1
+        return fail(exc, 1)
 
 
 if __name__ == "__main__":

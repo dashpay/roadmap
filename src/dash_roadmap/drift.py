@@ -11,7 +11,9 @@ import os
 import re
 import secrets
 from datetime import UTC, datetime
+from http.client import HTTPException
 from typing import NamedTuple
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 
@@ -24,12 +26,15 @@ from .drive_transcripts import (
     TRANSCRIPTS,
     DriveError,
     file_id,
+    http_status,
     read_cursor,
 )
 from .pr_hygiene import RejectRedirects, isoformat, timestamp
 from .state_guard import UnsafeStatePathError
 
 REPORT = "drift-report.json"
+# Report key recording the Drive folder whose transcripts and cursor the report was verified against.
+REPORT_FOLDER_KEY = "drive_folder_id"
 CLASSIFICATIONS = ("on_plan", "slipping", "blocked", "off_plan", "scope_shift")
 LABELS = dict(zip(CLASSIFICATIONS, ("On plan", "Slipping", "Blocked", "Off plan", "Scope shift")))
 FINDING_KEYS = {"classification", "summary", "recommended_action", "citations"}
@@ -58,6 +63,10 @@ class DriftError(ValueError):
 
 class StaleDriftError(DriftError):
     """A drift report was produced for a different roadmap snapshot."""
+
+
+class DriftFolderMismatchError(DriftError):
+    """Transcripts or the stored report belong to a different Drive folder."""
 
 
 class CitationError(ValueError):
@@ -233,7 +242,7 @@ def active_transcripts(guard, team, folder):
     if cursor is None:
         return {}
     if cursor[FOLDER_KEY] != folder:
-        raise DriftError(FOLDER_MISMATCH)
+        raise DriftFolderMismatchError(FOLDER_MISMATCH)
     return cursor["files"]
 
 
@@ -275,6 +284,9 @@ def load_verified_drift(state, guard, folder):
     if not isinstance(report, dict) or report.get("verified") is not True:
         return VerifiedDrift([], ["drift report is not verified; drift omitted"], 0)
     candidate = {key: report.get(key) for key in ("schema_version", "team", "snapshot_generated_at", "findings")}
+    # Even snapshot-only findings were judged against one folder's meetings, so a folder change voids them.
+    if REPORT_FOLDER_KEY not in report or report[REPORT_FOLDER_KEY] != folder:
+        return VerifiedDrift([], ["drift report was built from a different Google Drive folder; drift omitted"], 0)
     try:
         allowed = active_transcripts(guard, state["team"], folder)
     except DriftError:
@@ -309,10 +321,15 @@ def llm_shape(url):
 
 def http_post(url, headers, body, limit):
     request = Request(url, data=body, headers=headers, method="POST")
-    with build_opener(RejectRedirects()).open(request, timeout=LLM_TIMEOUT) as response:
-        if response.status != 200:
-            raise DriftError(f"Unexpected LLM HTTP status: {response.status}")
-        data = response.read(limit + 1)
+    try:
+        with build_opener(RejectRedirects()).open(request, timeout=LLM_TIMEOUT) as response:
+            if response.status != 200:
+                raise DriftError(f"Unexpected LLM HTTP status: {response.status}")
+            data = response.read(limit + 1)
+    except HTTPError as exc:
+        raise DriftError(f"LLM HTTP error {http_status(exc)}") from None
+    except (OSError, HTTPException):
+        raise DriftError("LLM request failed") from None
     if len(data) > limit:
         raise DriftError(f"LLM response exceeds {limit} bytes")
     return data
@@ -491,6 +508,7 @@ def run_drift(state, guard, *, folder, input_report=None, llm=None, dry_run=Fals
     else:
         candidate = extract_candidate(state, guard, llm or DataOnlyLLM.from_env(), allowed)
     report = verify_drift_report(candidate, state, transcript_reader(guard, allowed), now=now)
+    report[REPORT_FOLDER_KEY] = folder
     if not dry_run:
         guard.write_json(REPORT, report)
     return {"team": state["team"], "dry_run": dry_run, "written": not dry_run,

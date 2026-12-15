@@ -7,6 +7,7 @@ import pytest
 from dash_roadmap.cli import main
 from dash_roadmap.drift import (
     REPORT,
+    REPORT_FOLDER_KEY,
     SYSTEM_PROMPT,
     DataOnlyLLM,
     DriftError,
@@ -201,6 +202,13 @@ def test_input_report_is_verified_and_stored_without_llm(state):
     assert result["rejected_findings"] == [{"index": 1, "reason": "finding has no citations"}]
     stored = state.read_json(REPORT)
     assert stored["verified"] is True and len(stored["findings"]) == 1 and len(stored["rejected_findings"]) == 1
+    assert stored[REPORT_FOLDER_KEY] == FOLDER
+
+
+def test_report_without_drive_records_no_folder(state):
+    state.write_json("candidate.json", candidate(finding(snapshot_citation())))
+    run_drift(make_state(), state, folder=None, input_report="candidate.json")
+    assert state.read_json(REPORT)[REPORT_FOLDER_KEY] is None
 
 
 def test_dry_run_does_not_write_report(state):

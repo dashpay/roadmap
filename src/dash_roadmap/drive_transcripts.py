@@ -6,6 +6,7 @@ import os
 import re
 from http.client import HTTPException, IncompleteRead
 from pathlib import PurePosixPath
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
 
@@ -40,6 +41,15 @@ class TooLargeError(DriveError):
     """A Drive download exceeded the configured byte limit."""
 
 
+class FolderMismatchError(DriveError):
+    """The cursor was built for a different Drive folder than the configured one."""
+
+
+def http_status(exc):
+    """Only the numeric status of an HTTP error; reason phrases and bodies are remote text."""
+    return exc.code if type(exc.code) is int else "unknown"
+
+
 def env_token(environ=None):
     token = (os.environ if environ is None else environ).get(ENV_TOKEN)
     if not token:
@@ -61,18 +71,23 @@ def declared_length(headers):
 def http_get(url, headers, limit):
     """GET at most `limit` bytes; a body shorter or longer than its Content-Length is an error."""
     request = Request(url, headers=headers)
-    with build_opener(RejectRedirects()).open(request, timeout=TIMEOUT) as response:
-        if response.status != 200:
-            raise DriveError(f"Unexpected Drive HTTP status: {response.status}")
-        length = declared_length(response.headers)
-        if length is not None and length > limit:
-            raise TooLargeError(f"Drive response exceeds {limit} bytes")
-        try:
-            data = response.read(limit + 1)
-        except IncompleteRead as exc:
-            raise DriveError("Drive download truncated before the end of the response") from exc
-        except HTTPException as exc:
-            raise DriveError("Drive response could not be read completely") from exc
+    try:
+        with build_opener(RejectRedirects()).open(request, timeout=TIMEOUT) as response:
+            if response.status != 200:
+                raise DriveError(f"Unexpected Drive HTTP status: {response.status}")
+            length = declared_length(response.headers)
+            if length is not None and length > limit:
+                raise TooLargeError(f"Drive response exceeds {limit} bytes")
+            try:
+                data = response.read(limit + 1)
+            except IncompleteRead:
+                raise DriveError("Drive download truncated before the end of the response") from None
+            except HTTPException:
+                raise DriveError("Drive response could not be read completely") from None
+    except HTTPError as exc:
+        raise DriveError(f"Drive HTTP error {http_status(exc)}") from None
+    except OSError:
+        raise DriveError("Drive request failed") from None
     if len(data) > limit:
         raise TooLargeError(f"Drive response exceeds {limit} bytes")
     if length is not None and len(data) != length:
@@ -82,18 +97,18 @@ def http_get(url, headers, limit):
 
 def file_id(value):
     if not isinstance(value, str) or not FILE_ID.fullmatch(value):
-        raise DriveError(f"Invalid Drive file ID: {value!r}")
+        raise DriveError("Invalid Drive file ID")
     try:
         return component(value)
-    except UnsafeStatePathError as exc:
-        raise DriveError(f"Invalid Drive file ID: {value!r}") from exc
+    except UnsafeStatePathError:
+        raise DriveError("Invalid Drive file ID") from None
 
 
 def drive_time(value):
     try:
         return timestamp(value)
-    except ValueError as exc:
-        raise DriveError(f"Invalid Drive modifiedTime: {value!r}") from exc
+    except ValueError:
+        raise DriveError("Invalid Drive modifiedTime") from None
 
 
 def listed_file(row):
@@ -208,7 +223,7 @@ def validate_cursor(cursor, team):
         if (not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str)
                 or not SHA256.fullmatch(entry["sha256"])
                 or entry.get("saved_file") != f"{TRANSCRIPTS}/{key}.txt"):
-            raise DriveError(f"{CURSOR}: invalid entry for {key}")
+            raise DriveError(f"{CURSOR}: invalid file entry")
         drive_time(entry.get("modified_time"))
     return cursor
 
@@ -238,7 +253,7 @@ def fetch_transcripts(state, local, client, *, dry_run=False, reset_cursor=False
     if cursor is None:
         cursor = empty_cursor(team, folder)
     elif cursor[FOLDER_KEY] != folder:
-        raise DriveError(FOLDER_MISMATCH)
+        raise FolderMismatchError(FOLDER_MISMATCH)
     since = cursor["last_modified_time"]
     watermark = drive_time(since) if since else None
     seen = set(cursor["seen_ids_at_last_modified"])

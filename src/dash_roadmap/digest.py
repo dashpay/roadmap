@@ -201,11 +201,16 @@ def count(value):
     return value
 
 
-def summary(state, drift=None):
-    """Fixed status codes and integer counts only, safe to hand to a host-privileged agent.
+TOTALS = ("open_prs", "linked_prs", "unmapped_prs", "unknown_prs")
 
-    No titles, logins, quotes, warnings text, or model prose are included.
-    """
+
+def pr_counts(state):
+    """All-PR totals recorded by sync; legacy snapshots report only the tracked subset, named as such."""
+    totals = state.get("totals")
+    if totals is not None:
+        if not isinstance(totals, dict) or set(totals) != set(TOTALS):
+            raise ValueError("Snapshot totals are invalid")
+        return {key: count(totals[key]) for key in TOTALS}
     prs = {}
     for epic in state["epics"]:
         for pr in epic["linked_prs"]:
@@ -214,14 +219,21 @@ def summary(state, drift=None):
     unmapped = {pr["key"] for pr in state["unmapped_prs"]}
     for pr in state["unmapped_prs"]:
         prs.setdefault(pr["key"], pr)
+    return {"tracked_open_prs": len(prs), "linked_prs": linked, "unmapped_prs": len(unmapped),
+            "unknown_prs": sum(pr["hygiene_status"] == "unknown" for pr in prs.values())}
+
+
+def summary(state, drift=None):
+    """Fixed status codes and integer counts only, safe to hand to a host-privileged agent.
+
+    No titles, logins, quotes, warnings text, or model prose are included.
+    """
     active = set(state["active_gates"])
     gates = [gate for gate in state["gates"] if gate["name"] in active]
     findings, drift_warnings, rejected = drift if drift else ((), (), 0)
     warnings = int(freshness(state).startswith("Warning")) + len(drift_warnings)
     return {
-        "team": state["team"], "status": "warning" if warnings else "ok",
-        "open_prs": len(prs), "linked_prs": linked, "unmapped_prs": len(unmapped),
-        "unknown_prs": sum(pr["hygiene_status"] == "unknown" for pr in prs.values()),
+        "team": state["team"], "status": "warning" if warnings else "ok", **pr_counts(state),
         "epics_done": sum(count(gate["epics_done"]) for gate in gates),
         "epics_total": sum(count(gate["epics_total"]) for gate in gates),
         "drift_verified_count": len(findings), "drift_rejected_count": count(rejected),

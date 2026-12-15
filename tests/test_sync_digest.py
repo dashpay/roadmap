@@ -13,6 +13,7 @@ from dash_roadmap.bootstrap import FIELD
 from dash_roadmap.cli import main
 from dash_roadmap.digest import render
 from dash_roadmap.drift import (
+    REPORT_FOLDER_KEY,
     active_transcripts,
     load_verified_drift,
     transcript_reader,
@@ -198,6 +199,7 @@ def test_complete_sync_writes_only_changed_summary_and_preserves_human_clears(pl
     assert plan == {"epic_key": EPIC, "item_id": "item", "value": "1 open PR, 0 late (1 mergeable)"}
     assert snapshot_epic(state)["health"] is None
     snapshot = state.read_json("roadmap-state.json")
+    assert snapshot["totals"] == {"open_prs": 1, "linked_prs": 1, "unmapped_prs": 0, "unknown_prs": 0}
     assert snapshot["pr_hygiene"]["available"] and snapshot["recommended_actions"][0]["kind"] == "merge_ready"
     assert len(snapshot["gates"]) == 9 and len(snapshot["epics"]) == 18
     owner = next(row for row in snapshot["owners"] if row["login"] == "QuantumExplorer")
@@ -363,8 +365,10 @@ def drift_fixture(platform, state, transcript=None, *, findings=None, unmapped=0
     ]
     candidate = {"schema_version": 1, "team": "platform", "snapshot_generated_at": snapshot["generated_at"],
                  "findings": findings}
-    state.write_json("drift-report.json", verify_drift_report(candidate, snapshot,
-                                                            transcript_reader(state, active_transcripts(state, "platform", FOLDER))))
+    allowed = active_transcripts(state, "platform", FOLDER)
+    report = verify_drift_report(candidate, snapshot, transcript_reader(state, allowed))
+    report[REPORT_FOLDER_KEY] = FOLDER
+    state.write_json("drift-report.json", report)
     return snapshot
 
 
@@ -423,7 +427,8 @@ def test_digest_drops_findings_that_fail_reverification(platform, state):
 @pytest.mark.parametrize("report, warning", [
     (None, "drift report not found"),
     ({"schema_version": 1, "verified": False}, "drift report is not verified; drift omitted"),
-    ({"schema_version": 1, "verified": True, "team": "core", "snapshot_generated_at": None, "findings": []},
+    ({"schema_version": 1, "verified": True, "team": "core", "snapshot_generated_at": None, "findings": [],
+      REPORT_FOLDER_KEY: FOLDER},
      "drift report is invalid; drift omitted"),
 ])
 def test_digest_warns_on_missing_or_unverified_drift(platform, state, report, warning):
@@ -603,3 +608,45 @@ def test_slack_http_post_rejects_redirects_with_timeout(monkeypatch):
     monkeypatch.setattr(slack, "build_opener", opener)
     assert slack.http_post(slack.API, {}, b"{}", 100) == b'{"ok": true}'
     assert seen == {"handlers": ["RejectRedirects"], "timeout": 20, "method": "POST", "url": slack.API}
+
+
+@pytest.mark.parametrize("report_folder", ["synthetic-drive-folder-0002", None, "missing"])
+def test_digest_omits_drift_report_from_another_folder(platform, state, report_folder):
+    pr_cite = {"type": "snapshot", "pr_key": f"{PRIMARY}#6807", "stage": "mergeable", "age_hours": 25}
+    snapshot = drift_fixture(platform, state, findings=[
+        {"classification": "on_plan", "summary": "Snapshot only", "recommended_action": "Merge",
+         "citations": [pr_cite]}])
+    assert load_verified_drift(snapshot, state, FOLDER).findings
+    report = state.read_json("drift-report.json")
+    if report_folder == "missing":
+        del report[REPORT_FOLDER_KEY]
+    else:
+        report[REPORT_FOLDER_KEY] = report_folder
+    state.write_json("drift-report.json", report)
+    drift = load_verified_drift(snapshot, state, FOLDER)
+    assert drift == ([], ["drift report was built from a different Google Drive folder; drift omitted"], 0)
+    assert "Snapshot only" not in render(snapshot, drift=drift)
+
+
+def test_summary_counts_all_open_prs_from_sync_totals(platform, state, capsys):
+    github, feed = GitHub(platform), make_feed(platform)
+    github.repo_reads[PRIMARY] = [live_pr(PRIMARY, 6807), live_pr(PRIMARY, 900, base="master"),
+                                  live_pr(PRIMARY, 901)]
+    feed["prs"]["prs"] = [hygiene_pr(PRIMARY, 6807), hygiene_pr(PRIMARY, 900)]
+    read(platform, state, github, feed)
+    snapshot = state.read_json("roadmap-state.json")
+    assert snapshot["totals"] == {"open_prs": 3, "linked_prs": 1, "unmapped_prs": 1, "unknown_prs": 1}
+    assert digest_cli(state, "--summary-only") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert (data["open_prs"], data["linked_prs"], data["unmapped_prs"], data["unknown_prs"]) == (3, 1, 1, 1)
+
+    del snapshot["totals"]
+    state.write_json("roadmap-state.json", snapshot)
+    assert digest_cli(state, "--summary-only") == 0
+    legacy = json.loads(capsys.readouterr().out)
+    assert "open_prs" not in legacy and legacy["tracked_open_prs"] == 2
+    assert (legacy["linked_prs"], legacy["unmapped_prs"], legacy["unknown_prs"]) == (1, 1, 1)
+
+    snapshot["totals"] = {"open_prs": "3", "linked_prs": 1, "unmapped_prs": 1, "unknown_prs": 1}
+    state.write_json("roadmap-state.json", snapshot)
+    assert digest_cli(state, "--summary-only") == 1

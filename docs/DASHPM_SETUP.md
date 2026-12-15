@@ -46,7 +46,8 @@ when set. The folder ID is the last path segment of the Drive folder's URL.
 `drive-cursor.json` is bound to the folder it was built from. After changing the
 folder, `fetch-transcripts` refuses to run until a lead reruns it with
 `--reset-cursor`; transcripts from the previous folder are then ignored by `drift`
-and the digest.
+and the digest. `drift-report.json` also records its folder, so the digest omits a
+report built from another folder (with a warning) until `drift` runs again.
 
 ## 3. Credentials
 
@@ -86,16 +87,30 @@ The bot runs only commands whose output is an exit code, fixed status codes, or 
 counts:
 
 ```sh
-uv run dash-roadmap sync --team platform > /dev/null      # exit code only
-uv run dash-roadmap fetch-transcripts --team platform     # counts only
-uv run dash-roadmap drift --team platform                 # status + counts only
-uv run dash-roadmap digest --team platform --include-drift --summary-only
-uv run dash-roadmap digest --team platform --include-drift --post-slack
+uv run dash-roadmap sync --team platform --bot-safe
+uv run dash-roadmap fetch-transcripts --team platform --bot-safe
+uv run dash-roadmap drift --team platform --bot-safe
+uv run dash-roadmap digest --team platform --include-drift --summary-only --bot-safe
+uv run dash-roadmap digest --team platform --include-drift --post-slack --bot-safe
 ```
+
+`--bot-safe` makes every command print a single JSON object with fixed codes and integer
+counts, keep stderr empty, and report failures only as
+`{"ok": false, "error_code": "<code>"}`. It refuses commands that would print untrusted
+text (plain `digest`, `bootstrap`, `sync --sync-project`).
+
+| Exit code | Meaning | Bot action |
+| --- | --- | --- |
+| `0` | Success | Continue. |
+| `3` | `sync` wrote a snapshot, but GitHub or PR Hygiene data was incomplete | Continue; the digest carries the warning. |
+| `1` | Failure; `sync` wrote no new snapshot | Stop. Do not post to Slack. Report the `error_code`. |
+| `2` | Unsafe state path, invalid configuration, or unsupported `--bot-safe` command | Stop and report the `error_code`. |
 
 `--summary-only` prints `team`, `status`, `open_prs`, `linked_prs`, `unmapped_prs`,
 `unknown_prs`, `epics_done`, `epics_total`, `drift_verified_count`,
-`drift_rejected_count`, and `warnings_count`. `--post-slack` sends the escaped digest
+`drift_rejected_count`, and `warnings_count`. PR totals come from the `totals` that
+`sync` records over all open PRs; older snapshots without them report
+`tracked_open_prs` instead of `open_prs`. `--post-slack` sends the escaped digest
 straight from the CLI to Slack (`parse: "none"`, no link names, no unfurls) and prints
 only `ok`, `channel_redacted`, `ts`, and `chars`.
 

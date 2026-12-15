@@ -343,7 +343,7 @@ def test_rejects_corrupt_cursor(state):
         run(state, FakeDrive())
     cursor["files"]["x-file"]["saved_file"] = "../roadmap-state.json"
     state.write_json(CURSOR, cursor)
-    with pytest.raises(DriveError, match="invalid entry"):
+    with pytest.raises(DriveError, match="invalid file entry"):
         run(state, FakeDrive())
 
 

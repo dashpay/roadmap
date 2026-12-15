@@ -81,7 +81,12 @@ integer counts, and `--post-slack` posts the Slack digest to
 `slack.channel_id` with `DASH_ROADMAP_SLACK_BOT_TOKEN` and prints only the
 delivery status, so an agent never reads untrusted text. `fetch-transcripts`
 and `drift` print counts only; `fetch-transcripts --reset-cursor` starts over
-after the Drive folder changes.
+after the Drive folder changes. Agents pass `--bot-safe` so stdout holds
+only fixed codes and integer counts and failures print
+`{"ok": false, "error_code": ...}` with empty stderr. `sync` exits `0` when
+complete, `3` when it wrote a snapshot with incomplete GitHub or PR Hygiene
+data, `1` when it failed without writing one, and `2` on unsafe state paths
+or invalid configuration.
 
 ## Runtime data
 

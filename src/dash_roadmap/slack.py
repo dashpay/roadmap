@@ -3,6 +3,8 @@
 import json
 import os
 import re
+from http.client import HTTPException
+from urllib.error import HTTPError
 from urllib.request import Request, build_opener
 
 from .pr_hygiene import RejectRedirects
@@ -30,10 +32,17 @@ def slack_token(environ=None):
 
 def http_post(url, headers, body, limit):
     request = Request(url, data=body, headers=headers, method="POST")
-    with build_opener(RejectRedirects()).open(request, timeout=TIMEOUT) as response:
-        if response.status != 200:
-            raise SlackError(f"Unexpected Slack HTTP status: {response.status}")
-        data = response.read(limit + 1)
+    try:
+        with build_opener(RejectRedirects()).open(request, timeout=TIMEOUT) as response:
+            if response.status != 200:
+                raise SlackError(f"Unexpected Slack HTTP status: {response.status}")
+            data = response.read(limit + 1)
+    except HTTPError as exc:
+        # Only the numeric status: reason phrases and bodies are remote text.
+        code = exc.code if type(exc.code) is int else "unknown"
+        raise SlackError(f"Slack HTTP error {code}") from None
+    except (OSError, HTTPException):
+        raise SlackError("Slack request failed") from None
     if len(data) > limit:
         raise SlackError(f"Slack response exceeds {limit} bytes")
     return data
