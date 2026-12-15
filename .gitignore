@@ -1,5 +1,5 @@
 # Runtime state, transcripts, summaries, history, backups, and private local bindings
-# MUST NEVER enter git. Enforced by state_guard.py, pre-commit/staged check, and CI.
+# MUST NEVER enter git. Enforced by state_guard.py, pre-commit/pre-push hooks, and CI.
 state/
 transcripts/
 summaries/
@@ -13,11 +13,8 @@ drift-report.json
 *.vtt
 *.srt
 *.bak
-*.sqlite
-*.sqlite3
-*.sqlite3-*
-.env
-.env.*
+*.sqlite*
+.env*
 
 # Python / uv / pytest
 __pycache__/
