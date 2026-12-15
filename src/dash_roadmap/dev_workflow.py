@@ -2,12 +2,14 @@
 
 import argparse
 import re
+from datetime import UTC, datetime, timedelta
 
 from .bootstrap import SELECT, check_field, named_fields, options, verified_epics
 from .config import LOGIN, repo_name
 from .digest import freshness
 from .github_client import API, require, scope
-from .sync import field_value
+from .pr_hygiene import timestamp
+from .sync import TRAILER, field_value
 
 COMMANDS = {
     "show": "Show release gates, epics, and developer queues",
@@ -45,6 +47,7 @@ def add_arguments(commands):
     target = command.add_mutually_exclusive_group(required=True)
     target.add_argument("--epic")
     target.add_argument("--issue", type=positive_number)
+    command.add_argument("--repo", metavar="OWNER/REPO", help="Repository for --issue (defaults to the primary repo)")
     command.add_argument("--status")
     command.add_argument("--health")
     for name in ("link-pr", "move"):
@@ -84,13 +87,24 @@ def reviewers(pr):
                   | set(pr.get("objectors", [])), key=str.casefold)
 
 
-def show(config, state, client, args):
+def validate_show_filters(config, args):
+    if args.release is not None and args.release not in config.releases:
+        raise ValueError(f"Unknown release {args.release!r}. See teams/{config.team}/releases.yml for release IDs.")
+    if args.epic is not None:
+        epic_definition(config, args.epic)
+
+
+def show(config, state, client, args, *, now=None):
     try:
         snapshot = load_snapshot(state, config.team, config)
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"No roadmap snapshot. Run show --team {config.team} --refresh "
                                 "with the same state directory.") from exc
 
+    generated, _ = timestamp(snapshot.get("generated_at"))
+    max_age = config.pr_hygiene["max_snapshot_age_hours"]
+    stale = (now if now is not None else datetime.now(UTC)) - generated > timedelta(hours=max_age)
+    warnings = [f"Roadmap snapshot is stale (older than {max_age} hours). Run show with --refresh."] if stale else []
     owner = resolve_login(client, "@me") if args.mine else args.owner
     if owner is not None and not LOGIN.fullmatch(owner):
         raise ValueError(f"Invalid GitHub login: {owner!r}")
@@ -119,6 +133,8 @@ def show(config, state, client, args):
         **{key: snapshot[key] for key in ("schema_version", "team", "active_release", "generated_at", "project_url",
                                           "pr_hygiene", "github_read_errors")},
         "filters": {"release": args.release, "epic": args.epic, "owner": owner},
+        "stale": stale,
+        "warnings": warnings,
         "progress_available": not {"project", "epic_links"}.intersection(snapshot["github_read_errors"]),
         "releases": [row for row in snapshot["releases"] if (not args.release or row["id"] == args.release)
                      and (not args.epic or row["id"] == selected.get("release"))],
@@ -150,6 +166,7 @@ def render_pr(pr):
 def render_show(view, warning):
     lines = [f"{view['team']} roadmap | Active release {display(view['active_release'])}",
              f"Snapshot {display(view['generated_at'])} | {display(view['project_url'])}", display(warning)]
+    lines.extend(f"Warning: {message}" for message in view["warnings"])
     if error := view["pr_hygiene"].get("error"):
         lines.append(f"  PR Hygiene: {display(error)}")
     lines.extend(f"  {display(source)}: {display(error)}" for source, error in view["github_read_errors"].items())
@@ -199,6 +216,13 @@ def epic_definition(config, key):
     return config.epics[key]
 
 
+def tracked_repo(config, value):
+    repo = repo_name(config.github["primary_repo"] if value is None else value)
+    if repo not in config.repos:
+        raise ValueError(f"Repository {repo!r} is outside the roadmap team")
+    return repo
+
+
 def live_epic(config, client, key):
     issues, _ = verified_epics(config, client.issues(config.github["primary_repo"]))
     return issues.get(key)
@@ -219,8 +243,8 @@ def epic_issue_number(config, state, client, key):
 
 
 def pr_trailers(body, key, repo, primary, issue_number):
-    trailer = f"Roadmap: {key}"
-    lines = [] if trailer in body.splitlines() else [trailer]
+    existing = {match.lower() for match in TRAILER.findall(body)}
+    lines = [] if key.lower() in existing else [f"Roadmap: {key}"]
     if issue_number is not None:
         qualified = re.escape(f"{primary}#{issue_number}")
         url = re.escape(f"https://github.com/{primary}/issues/{issue_number}")
@@ -228,7 +252,14 @@ def pr_trailers(body, key, repo, primary, issue_number):
         if not re.search(rf"(?:(?<![\w./-]){qualified}|{url}{local})(?![\w/])", body, re.IGNORECASE):
             reference = f"#{issue_number}" if repo == primary else f"{primary}#{issue_number}"
             lines.append(f"Part of {reference}")
-    return lines
+    return lines, existing
+
+
+def resolve_assignee(client, repo, login):
+    login = resolve_login(client, login)
+    if login is not None and not client.can_assign(repo, login):
+        raise ValueError(f"GitHub login {login!r} cannot be assigned in {repo}")
+    return login
 
 
 def is_assigned(subject, login):
@@ -251,10 +282,8 @@ def plan_result(config, args, changes, **target):
 def link_pr(config, state, client, args):
     epic = epic_definition(config, args.epic)
     primary = config.github["primary_repo"]
-    repo = repo_name(args.repo if args.repo is not None else primary)
-    if repo not in config.repos:
-        raise ValueError(f"Repository {repo!r} is outside the roadmap team")
-    login = resolve_login(client, args.assign)
+    repo = tracked_repo(config, args.repo)
+    login = resolve_assignee(client, repo, args.assign)
     number = epic_issue_number(config, state, client, args.epic)
     milestone = None
     if repo == primary:
@@ -276,13 +305,18 @@ def link_pr(config, state, client, args):
     require(pull.get("number") == args.pr and isinstance(pull.get("title"), str) and "body" in pull
             and (pull["body"] is None or isinstance(pull["body"], str)), "Incomplete or unexpected PR read")
     body = pull["body"] or ""
-    trailers = pr_trailers(body, args.epic, repo, primary, number)
+    trailers, existing_trailers = pr_trailers(body, args.epic, repo, primary, number)
+    other_epics = sorted(existing_trailers - {args.epic.lower()})
+    warnings = [f"PR already has Roadmap trailers for other epic keys: {', '.join(other_epics)}"] if other_epics else []
     changes = []
     if trailers:
         changes.append({"action": "append_pr_body", "lines": trailers})
-    set_milestone = milestone and (pull["milestone"] or {}).get("number") != milestone["number"]
+    previous = pull["milestone"] if milestone else None
+    set_milestone = milestone and (previous or {}).get("number") != milestone["number"]
     if set_milestone:
-        changes.append({"action": "set_milestone", "title": milestone["title"], "number": milestone["number"]})
+        previous_milestone = {"title": previous["title"], "number": previous["number"]} if previous else None
+        changes.append({"action": "set_milestone", "title": milestone["title"], "number": milestone["number"],
+                        "previous_milestone": previous_milestone})
     add_label, remove_labels = False, []
     if label:
         labels = {row["name"]: row for row in client.rest_list(labels_endpoint)}
@@ -322,7 +356,7 @@ def link_pr(config, state, client, args):
         if assign:
             add_assignee(client, issue_endpoint, login)
     return plan_result(config, args, changes, repo=repo, pr=args.pr, title=pull["title"], epic=args.epic,
-                       epic_issue=number)
+                       epic_issue=number, existing_roadmap_trailers=sorted(existing_trailers), warnings=warnings)
 
 
 def project_option(fields, name, requested):
@@ -350,22 +384,27 @@ def move(config, client, args):
     requested = {alias: value for alias in ("status", "health") if (value := getattr(args, alias)) is not None}
     if not requested and args.assign is None:
         raise ValueError("move requires at least one of --status, --health, or --assign")
-    primary = config.github["primary_repo"]
+    if args.repo is not None and args.epic is not None:
+        raise ValueError("--repo requires --issue")
+    repo = tracked_repo(config, args.repo)
     epic = None
     if args.epic is not None:
         epic_definition(config, args.epic)
         epic = live_epic(config, client, args.epic)
         require(epic is not None, f"No trusted issue marker found for epic {args.epic!r}")
     number = epic["number"] if epic else args.issue
-    endpoint = f"repos/{primary}/issues/{number}"
+    repository_url = f"{API}/repos/{repo}"
+    endpoint = f"repos/{repo}/issues/{number}"
     issue = read_object(client, endpoint)
     issue_id = issue.get("node_id")
+    issue_repo = issue.get("repository_url")
     require(issue.get("number") == number and isinstance(issue.get("title"), str) and issue_id
-            and "pull_request" not in issue
-            and (epic is None or issue_id == epic["id"]), f"Expected issue {primary}#{number}")
+            and isinstance(issue_repo, str) and issue_repo.casefold() == repository_url.casefold()
+            and "pull_request" not in issue and (epic is None or issue_id == epic["id"]),
+            f"Expected issue {repo}#{number}")
     project_id = client.project(config.github["org"], config.github["project_number"])["id"]
     items = [row["id"] for row in client.issue_project_items(issue_id) if scope(row, "project")["id"] == project_id]
-    require(len(items) == 1, f"Expected one item on {config.project_url} for issue {primary}#{number}")
+    require(len(items) == 1, f"Expected one item on {config.project_url} for issue {repo}#{number}")
     item_id = items[0]
 
     fields = named_fields(client.fields(project_id)) if requested else {}
@@ -378,7 +417,7 @@ def move(config, client, args):
         if field_value(item, alias, SELECT_VALUE, "optionId") != option["id"]:
             changes.append({"action": "set_project_field", "field": field["name"], "field_id": field["id"],
                             "option": option["name"], "option_id": option["id"]})
-    login = resolve_login(client, args.assign)
+    login = resolve_assignee(client, repo, args.assign)
     assign = login is not None and not is_assigned(issue, login)
 
     if args.apply and changes:
@@ -392,5 +431,5 @@ def move(config, client, args):
         changes.append({"action": "add_assignee", "login": login})
         if args.apply:
             add_assignee(client, endpoint, login)
-    return plan_result(config, args, changes, repo=primary, issue=number, title=issue["title"], epic=args.epic,
+    return plan_result(config, args, changes, repo=repo, issue=number, title=issue["title"], epic=args.epic,
                        project_id=project_id, project_item_id=item_id)

@@ -1,10 +1,12 @@
 import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
 
-from dash_roadmap import cli
-from dash_roadmap.github_client import GitHubClient
+from dash_roadmap import cli, dev_workflow
+from dash_roadmap.github_client import API, GitHubClient
 
 PRIMARY = "dashpay/platform"
 SIBLING = "dashpay/grovedb"
@@ -73,6 +75,10 @@ class FakeGitHub(GitHubClient):
         self.pull = {"number": 100, "title": "Adjust activation tests", "body": "Existing context.",
                      "milestone": None, "assignees": [login("Bob")], "node_id": "PR100"}
         self.issue = {"number": 42, "title": "Identity keys", "assignees": [login("Bob")], "node_id": "I42"}
+        self.issue["repository_url"] = f"{API}/repos/{PRIMARY}"
+        self.sibling_issue = {"number": 42, "title": "Sibling issue", "assignees": [], "node_id": "S42",
+                              "repository_url": f"{API}/repos/{SIBLING}"}
+        self.assignable = {"alice", "bob"}
         self.marked_issue = {"number": 42, "id": "I42", "repository": {"nameWithOwner": PRIMARY},
                              "body": f"<!-- dash-roadmap-epic: platform/{EPIC} -->", "authorAssociation": "MEMBER"}
         self.project_items_data = [{"id": "unrelated-item", "project": {"id": "other-project"}},
@@ -81,10 +87,15 @@ class FakeGitHub(GitHubClient):
                                   "isArchived": False, "project": {"id": "project-id"},
                                   "content": {"id": "I42", "__typename": "Issue"}}
         self.field_values = {"status": "todo", "health": "on-track"}
+        self.sibling_field_values = self.field_values.copy()
         self.field_options = {"status": [("todo", "Todo"), ("in-review", "In review / testing")],
                               "health": [("on-track", "On Track"), ("at-risk", "At Risk")]}
         self.save_project_changes = True
         self.save_assignees = True
+
+    def can_assign(self, repo, assignee):
+        self.reads.append(f"repos/{repo}/assignees/{assignee}")
+        return assignee.casefold() in self.assignable
 
     @staticmethod
     def label_row(name):
@@ -111,6 +122,8 @@ class FakeGitHub(GitHubClient):
                 return self.pull.copy(), []
             if path == f"repos/{PRIMARY}/issues/42":
                 return self.issue.copy(), []
+            if path == f"repos/{SIBLING}/issues/42":
+                return self.sibling_issue.copy(), []
             if path.endswith("/milestones"):
                 assert path == f"repos/{PRIMARY}/milestones"
                 return self.milestones_data, []
@@ -131,7 +144,10 @@ class FakeGitHub(GitHubClient):
             self.pull["milestone"] = self.milestones_data[0]
             return self.pull.copy(), []
         assert path.endswith("/assignees") and method == "POST"
-        subject = self.issue if path.endswith("/42/assignees") else self.pull
+        if path == f"repos/{SIBLING}/issues/42/assignees":
+            subject = self.sibling_issue
+        else:
+            subject = self.issue if path.endswith("/42/assignees") else self.pull
         if self.save_assignees:
             subject["assignees"].extend(login(name) for name in body["assignees"])
         return subject.copy(), []
@@ -144,6 +160,8 @@ class FakeGitHub(GitHubClient):
             assert variables == {"org": "dashpay", "number": 3}
             return {"organization": {"id": "org-id", "projectV2": {"id": "project-id"}}}
         if "projectItems(first:" in query:
+            if variables["id"] == "S42":
+                return {"node": {"projectItems": self.page([{"id": "sibling-item", "project": {"id": "project-id"}}])}}
             assert variables["id"] == "I42"
             return {"node": {"projectItems": self.page(self.project_items_data)}}
         if "fields(first:" in query:
@@ -154,20 +172,26 @@ class FakeGitHub(GitHubClient):
                     {"id": key, "name": title, "color": "GRAY", "description": ""} for key, title in entries]}
                 for alias, entries in self.field_options.items()
             ])}}
-        assert "... on ProjectV2Item" in query and variables == {"id": "item-id"}
-        return {"node": {**self.project_item_data, **{
+        assert "... on ProjectV2Item" in query and variables["id"] in {"item-id", "sibling-item"}
+        item = self.project_item_data
+        values = self.field_values
+        if variables["id"] == "sibling-item":
+            item = {**item, "id": "sibling-item", "content": {"id": "S42", "__typename": "Issue"}}
+            values = self.sibling_field_values
+        return {"node": {**item, **{
             alias: {"__typename": "ProjectV2ItemFieldSingleSelectValue", "optionId": value}
-            for alias, value in self.field_values.items() if f"{alias}: fieldValueByName" in query
+            for alias, value in values.items() if f"{alias}: fieldValueByName" in query
         }}}
 
     def graphql_mutation(self, query, variables):
         action = query.split("{", 1)[1].split("(", 1)[0].strip()
         self.writes.append((action, variables))
         if action == "updateProjectV2ItemFieldValue":
-            assert variables["projectId"] == "project-id" and variables["itemId"] == "item-id"
+            assert variables["projectId"] == "project-id" and variables["itemId"] in {"item-id", "sibling-item"}
             if self.save_project_changes:
-                self.field_values[variables["fieldId"]] = variables["value"]["singleSelectOptionId"]
-            return {action: {"projectV2Item": {"id": "item-id"}}}
+                values = self.sibling_field_values if variables["itemId"] == "sibling-item" else self.field_values
+                values[variables["fieldId"]] = variables["value"]["singleSelectOptionId"]
+            return {action: {"projectV2Item": {"id": variables["itemId"]}}}
         assert variables["labelableId"] == self.pull["node_id"]
         ids = set(variables["labelIds"])
         if action == "addLabelsToLabelable":
@@ -264,6 +288,33 @@ def test_show_missing_state(invoke):
     assert (code, out) == (1, "") and "--refresh" in err
 
 
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_show_snapshot_age(platform, state, snapshot, over_limit):
+    state.write_json("roadmap-state.json", snapshot)
+    generated = datetime.fromisoformat(snapshot["generated_at"]).astimezone(UTC)
+    now = generated + timedelta(hours=platform.pr_hygiene["max_snapshot_age_hours"], seconds=int(over_limit))
+    args = SimpleNamespace(mine=False, owner=None, release=None, epic=None, format="json")
+    view = dev_workflow.show(platform, state, GitHubClient(), args, now=now)
+    assert view["stale"] is over_limit
+    assert any("--refresh" in warning for warning in view["warnings"]) is over_limit
+    args.format = "text"
+    out = dev_workflow.show(platform, state, GitHubClient(), args, now=now)
+    assert ("stale" in out and "--refresh" in out) is over_limit
+
+
+@pytest.mark.parametrize(("filter_arg", "value", "message"), [
+    ("--release", "unknown", "Unknown release"),
+    ("--epic", "5.2/unknown", "Unknown epic"),
+])
+def test_show_rejects_unknown_filters_before_refresh(invoke, monkeypatch, filter_arg, value, message):
+    def unexpected_sync(*args, **kwargs):
+        pytest.fail("Unknown filters must be rejected before sync")
+
+    monkeypatch.setattr(cli, "sync", unexpected_sync)
+    code, out, err = invoke("show", filter_arg, value, "--refresh")
+    assert (code, out) == (1, "") and message in err and value in err
+
+
 def test_show_marks_progress_unavailable_when_project_read_failed(invoke, state, snapshot):
     snapshot["github_read_errors"] = {"project": "Project read incomplete"}
     snapshot["pr_hygiene"]["error"] = "PR Hygiene read incomplete"
@@ -300,14 +351,16 @@ def test_link_pr_dry_run_apply_and_repeat(invoke, github, state, snapshot):
     flags = ["--pr", "100", "--epic", EPIC, "--priority", "high", "--assign", "@me"]
     plan = success(invoke("link-pr", *flags))
     assert plan == {"team": "platform", "mode": "dry-run", "repo": PRIMARY, "pr": 100,
-                    "title": github.pull["title"], "epic": EPIC, "epic_issue": 42, "changes": [
+                    "title": github.pull["title"], "epic": EPIC, "epic_issue": 42,
+                    "existing_roadmap_trailers": [], "warnings": [], "changes": [
                         {"action": "append_pr_body", "lines": [f"Roadmap: {EPIC}", "Part of #42"]},
-                        {"action": "set_milestone", "title": "v5.2.0", "number": 8},
+                        {"action": "set_milestone", "title": "v5.2.0", "number": 8, "previous_milestone": None},
                         {"action": "add_label", "name": "priority: high"},
                         {"action": "remove_labels", "names": ["priority: low", "priority: medium"]},
                         {"action": "add_assignee", "login": "Alice"},
                     ]}
     assert not github.writes and not any("issues(first:" in query for query in github.reads)
+    assert f"repos/{PRIMARY}/assignees/Alice" in github.reads
     assert success(invoke("link-pr", *flags, "--apply")) == {**plan, "mode": "apply"}
     assert github.pull["body"] == f"Existing context.\n\nRoadmap: {EPIC}\nPart of #42"
     assert github.pull["milestone"] == {"title": "v5.2.0", "number": 8}
@@ -324,6 +377,9 @@ def test_link_pr_dry_run_apply_and_repeat(invoke, github, state, snapshot):
     ("Part of DASHPAY/PLATFORM#42", ["Roadmap"]),
     ("See https://github.com/dashpay/platform/issues/42", ["Roadmap"]),
     (f"Roadmap: {EPIC}\r\n", ["Part of #42"]),
+    (f"roadmap: {EPIC.upper()}", ["Part of #42"]),
+    (f"Roadmap:    {EPIC}   ", ["Part of #42"]),
+    (f" \tRoadmap:\t{EPIC}", ["Part of #42"]),
     (f"Roadmap: {EPIC}-different\nRefs #420", ["Roadmap", "Part of #42"]),
 ])
 def test_link_pr_preserves_existing_references(invoke, github, existing, append):
@@ -341,6 +397,29 @@ def test_link_pr_cross_repo_and_live_epic_lookup(invoke, github):
     assert any("issues(first:" in query for query in github.reads)
     assert not any(path.endswith("/milestones") for path in github.reads)
     assert [write[:2] for write in github.writes] == [("PATCH", f"repos/{SIBLING}/pulls/100")]
+
+
+def test_link_pr_plan_shows_conflicting_trailer_and_previous_milestone(invoke, github):
+    github.pull["body"] = f"roadmap: {OTHER_RELEASE.upper()}\nRoadmap: {EPIC}"
+    github.pull["milestone"] = {"title": "v5.3.0", "number": 9, "state": "open"}
+    plan = success(invoke("link-pr", "--pr", "100", "--epic", EPIC))
+    assert plan["existing_roadmap_trailers"] == [EPIC, OTHER_RELEASE]
+    assert any(OTHER_RELEASE in warning for warning in plan["warnings"])
+    change = next(change for change in plan["changes"] if change["action"] == "set_milestone")
+    assert change["previous_milestone"] == {"title": "v5.3.0", "number": 9}
+    assert not github.writes
+
+
+@pytest.mark.parametrize(("command", "flags"), [
+    ("link-pr", ["--pr", "100", "--epic", EPIC]),
+    ("move", ["--issue", "42", "--status", "In review / testing"]),
+])
+@pytest.mark.parametrize("apply", [False, True])
+def test_unassignable_login_is_rejected_before_writes(invoke, github, command, flags, apply):
+    code, out, err = invoke(command, *flags, "--assign", "Unknown", *(["--apply"] if apply else []))
+    assert (code, out) == (1, "") and "cannot be assigned" in err
+    assert f"repos/{PRIMARY}/assignees/Unknown" in github.reads
+    assert not github.writes
 
 
 def test_link_pr_without_trusted_epic_issue_still_links_trailer(invoke, github):
@@ -411,6 +490,40 @@ def test_move_assign_only_checks_issue_project_membership(invoke, github):
     assert not any("fields(first:" in query for query in github.reads)
 
 
+def test_move_sibling_issue_does_not_collide_with_primary_issue(invoke, github):
+    flags = ["--issue", "42", "--repo", "DashPay/GroveDB", "--status", "In review / testing", "--assign", "@me"]
+    plan = success(invoke("move", *flags))
+    assert (plan["repo"], plan["issue"], plan["title"], plan["project_item_id"]) == (
+        SIBLING, 42, "Sibling issue", "sibling-item")
+    assert f"repos/{SIBLING}/assignees/Alice" in github.reads and not github.writes
+    applied = success(invoke("move", *flags, "--apply"))
+    assert applied == {**plan, "mode": "apply"}
+    assert github.writes == [
+        ("updateProjectV2ItemFieldValue", {"projectId": "project-id", "itemId": "sibling-item",
+                                           "fieldId": "status", "value": {"singleSelectOptionId": "in-review"}}),
+        ("POST", f"repos/{SIBLING}/issues/42/assignees", {"assignees": ["Alice"]}),
+    ]
+    assert github.field_values["status"] == "todo" and github.sibling_field_values["status"] == "in-review"
+    assert github.issue["assignees"] == [login("Bob")]
+
+
+@pytest.mark.parametrize(("target", "repo", "message"), [
+    (["--epic", EPIC], PRIMARY, "--repo requires --issue"),
+    (["--issue", "42"], "someone/irrelevant", "outside the roadmap team"),
+])
+def test_move_rejects_incompatible_repo(invoke, github, target, repo, message):
+    code, out, err = invoke("move", *target, "--repo", repo, "--assign", "@me", "--apply")
+    assert code != 0 and out == "" and message in err
+    assert not github.reads and not github.writes
+
+
+def test_move_rejects_issue_from_another_repository(invoke, github):
+    github.issue["repository_url"] = github.sibling_issue["repository_url"]
+    code, out, err = invoke("move", "--issue", "42", "--assign", "@me", "--apply")
+    assert (code, out) == (1, "") and f"Expected issue {PRIMARY}#42" in err
+    assert not github.writes
+
+
 @pytest.mark.parametrize(("invalid", "message"), [
     ("archived", "Expected an active Project item"),
     ("unattached", "Expected one item"),
@@ -460,3 +573,13 @@ def test_developer_commands_refused_before_any_state_or_github_access(invoke, mo
     monkeypatch.setattr(cli, "GitHubClient", fail)
     code, out, err = invoke(*args, "--bot-safe")
     assert (code, json.loads(out), err) == (2, {"ok": False, "error_code": "bot_safe_command_refused"}, "")
+
+
+@pytest.mark.parametrize("args", [["show"], ["link-pr", "--pr", "100", "--epic", EPIC],
+                                  ["move", "--issue", "42", "--status", "Todo"]])
+def test_developer_commands_do_not_accept_abbreviated_bot_safe(invoke, capsys, args):
+    with pytest.raises(SystemExit) as exc:
+        invoke(*args, "--bot")
+    assert exc.value.code == 2
+    out, err = capsys.readouterr()
+    assert out == "" and "unrecognized arguments: --bot" in err

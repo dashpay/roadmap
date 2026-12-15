@@ -44,29 +44,35 @@ uv run dash-roadmap show --team platform --release 5.2 --mine --format json
 uv run dash-roadmap show --team platform --epic 5.2/pq-identity-keys
 uv run dash-roadmap link-pr --team platform --pr 123 --epic 5.2/pq-identity-keys --priority high --assign @me
 uv run dash-roadmap move --team platform --epic 5.2/pq-identity-keys --status 'In Progress' --health 'On Track'
+uv run dash-roadmap move --team platform --issue 123 --repo dashpay/grovedb --status 'In Progress'
 ```
 
 From another checkout, run `uv run --project "$DASH_ROADMAP_HOME" dash-roadmap`
 with the same arguments and point `DASH_ROADMAP_HOME` at a `dashpay/roadmap`
 checkout. `show` reads the local snapshot and prints plain text by default.
 `--refresh` runs a read-only GitHub sync and writes a new local snapshot.
-It exits `3` if that sync produces a partial snapshot and still displays the
-available data. `--owner LOGIN` and `--mine` select owned epics and linked PRs
-by author or recorded review participation. Owner queues and slot counts come
-from PR Hygiene. Unmapped PRs are listed at team scope and can be filtered by
-author.
+`show` warns when the snapshot exceeds the team's configured freshness limit
+and sets `stale` in JSON. It exits `3` if a refresh produces a partial snapshot
+and still displays the available data. `--owner LOGIN` and `--mine` select owned
+epics and linked PRs by author or recorded review participation. Owner queues
+and slot counts come from PR Hygiene. Unmapped PRs are listed at team scope and
+can be filtered by author.
 
 `link-pr` and `move` print JSON plans by default. After reviewing the plan,
 repeat the command with `--apply` to write the changes. Write access to the
 target repositories is required, and Project field updates also require the
 GitHub `project` scope. Both commands accept `--assign LOGIN` or `--assign @me`
-to add an assignee. `link-pr` accepts `--repo OWNER/REPO` for a tracked sibling
+to add an assignee and check eligibility against the target repository in the
+preview. `link-pr` accepts `--repo OWNER/REPO` for a tracked sibling
 repository. It sets release milestones on PRs in the team's primary repository
 and uses a qualified epic issue reference for sibling PRs when the issue is
-known. `move` also accepts `--issue NUMBER` for an issue already on the
-configured Project. It accepts live Status and Health option names regardless
-of case. `--bot-safe` refuses all three developer commands with exit `2` and
-the `bot_safe_command_refused` code on stdout.
+known. The plan shows existing Roadmap trailers and the previous milestone
+when a change is planned. `move --issue NUMBER` targets an issue already on
+the configured Project, using the primary repository by default or a tracked
+sibling with `--repo OWNER/REPO`. `move --epic KEY` uses the primary repository.
+Status and Health option names are case-insensitive. `--bot-safe` refuses all
+three developer commands with exit `2` and the `bot_safe_command_refused` code
+on stdout.
 
 ## Applying reviewed changes
 

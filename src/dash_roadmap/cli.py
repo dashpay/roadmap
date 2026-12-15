@@ -10,7 +10,15 @@ from pathlib import Path
 
 from .bootstrap import bootstrap
 from .config import ConfigError, load_team
-from .dev_workflow import COMMANDS, add_arguments, link_pr, load_snapshot, move, show
+from .dev_workflow import (
+    COMMANDS,
+    add_arguments,
+    link_pr,
+    load_snapshot,
+    move,
+    show,
+    validate_show_filters,
+)
 from .digest import render, summary
 from .drift import (
     DataOnlyLLM,
@@ -77,7 +85,7 @@ class BotSafeParser(argparse.ArgumentParser):
 
 
 def parser(bot_safe=False):
-    command = (BotSafeParser if bot_safe else argparse.ArgumentParser)(prog="dash-roadmap")
+    command = (BotSafeParser if bot_safe else argparse.ArgumentParser)(prog="dash-roadmap", allow_abbrev=False)
     commands = command.add_subparsers(dest="command", required=True)
     options = {}
     for name, help_ in ({
@@ -88,7 +96,7 @@ def parser(bot_safe=False):
                              "and Google Docs attached to matching Calendar events",
         "drift": "Verify evidence-grounded drift findings against the local snapshot",
     } | COMMANDS).items():
-        sub = commands.add_parser(name, help=help_)
+        sub = commands.add_parser(name, help=help_, allow_abbrev=False)
         sub.add_argument("--team", required=True)
         sub.add_argument("--state-dir", default=os.environ.get("DASH_ROADMAP_STATE_DIR", "~/.dash-roadmap"))
         sub.add_argument("--bot-safe", action="store_true",
@@ -118,7 +126,7 @@ def parser(bot_safe=False):
                                   help="Verify a candidate JSON report inside the team state directory "
                                        "instead of calling the LLM API")
     options["drift"].add_argument("--dry-run", action="store_true", help="Verify without writing drift-report.json")
-    check = commands.add_parser("check-repo", help="Scan Git objects for private runtime data")
+    check = commands.add_parser("check-repo", help="Scan Git objects for private runtime data", allow_abbrev=False)
     mode = check.add_mutually_exclusive_group(required=True)
     for name in ("staged", "pre-push", "tracked"):
         mode.add_argument(f"--{name}", dest="mode", action="store_const", const=name)
@@ -220,6 +228,7 @@ def main(argv=None):
             emit(counts if bot_safe else result)
             return EXIT_PARTIAL if counts["status"] == "partial" else 0
         elif args.command == "show":
+            validate_show_filters(config, args)
             client = GitHubClient()
             status = sync_summary(sync(config, state, client))["status"] if args.refresh else None
             output(show(config, state, client, args))
