@@ -1,4 +1,5 @@
 
+from subprocess import CompletedProcess
 from unittest.mock import Mock
 
 import pytest
@@ -103,3 +104,18 @@ def test_read_only_transport_blocks_mutation_methods():
     with pytest.raises(IncompleteReadError, match="disabled"):
         client.rest_write("POST", "repos/o/r/issues", {})
     client.request.assert_not_called()
+
+
+@pytest.mark.parametrize(("status", "allowed"), [(204, True), (404, False), (200, None), (403, None)])
+def test_can_assign_checks_rest_status(monkeypatch, status, allowed):
+    command = Mock(return_value=CompletedProcess([], int(status >= 400),
+                                                 f"HTTP/2.0 {status}\r\n\r\n".encode(), b""))
+    monkeypatch.setattr("dash_roadmap.github_client.subprocess.run", command)
+    client = GitHubClient()
+    if allowed is None:
+        with pytest.raises(IncompleteReadError, match=str(status)):
+            client.can_assign("dashpay/platform", "Alice")
+    else:
+        assert client.can_assign("dashpay/platform", "Alice") is allowed
+    assert command.call_args.args[0] == ["gh", "api", "--hostname", "github.com", "--method", "GET", "--include",
+                                         "--", "repos/dashpay/platform/assignees/Alice"]

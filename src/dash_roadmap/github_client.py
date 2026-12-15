@@ -43,6 +43,12 @@ class IncompleteReadError(RuntimeError):
     """GitHub did not provide a complete required result."""
 
 
+class GitHubHTTPError(IncompleteReadError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 def require(condition, detail):
     if not condition:
         raise IncompleteReadError(detail)
@@ -113,7 +119,7 @@ class GitHubClient:
     def __init__(self, *, allow_writes=False):
         self.allow_writes = allow_writes
 
-    def request(self, method, url, body=None):
+    def request(self, method, url, body=None, *, expected_status=None):
         parsed = urlsplit(url)
         require(parsed.scheme == "https" and parsed.netloc == "api.github.com"
                 and parsed.path.startswith("/") and not parsed.fragment, "Unsafe GitHub API URL")
@@ -129,9 +135,13 @@ class GitHubClient:
             raise IncompleteReadError(f"GitHub request failed for {parsed.path}: {exc}") from exc
         raw_headers, separator, payload = response.stdout.replace(b"\r\n", b"\n").partition(b"\n\n")
         detail = response.stderr.decode(errors="replace").strip()[:500]
-        require(separator and not response.returncode, f"GitHub request failed for {parsed.path}: {detail}")
+        require(separator and raw_headers, f"GitHub request failed for {parsed.path}: {detail}")
         status, *headers = raw_headers.decode("iso-8859-1").splitlines()
-        require(re.match(r"HTTP/\S+ 2\d\d(?: |$)", status), f"GitHub request failed: {status}")
+        match = re.match(r"HTTP/\S+ (\d{3})(?: |$)", status)
+        require(match, f"GitHub request failed: {status}")
+        code = int(match[1])
+        if response.returncode or not 200 <= code < 300 or (expected_status is not None and code != expected_status):
+            raise GitHubHTTPError(code, f"GitHub request failed for {parsed.path} ({code}): {detail or status}")
         links = [line.partition(":")[2].strip() for line in headers if line.lower().startswith("link:")]
         try:
             return json.loads(payload) if payload.strip() else None, links
@@ -276,6 +286,15 @@ class GitHubClient:
     def label(self, repo, name):
         labels = self.rest_list(f"repos/{repo}/labels?per_page=100")
         return next((label for label in labels if label["name"].casefold() == name.casefold()), None)
+
+    def can_assign(self, repo, login):
+        try:
+            self.request("GET", f"{API}/repos/{repo}/assignees/{login}", expected_status=204)
+        except GitHubHTTPError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        return True
 
     def issue_types(self, organization_id):
         return self.node_collection("Organization", organization_id, "issueTypes", "id name isEnabled")
