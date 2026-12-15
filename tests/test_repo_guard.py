@@ -57,6 +57,23 @@ def test_private_bindings_email_and_tokens():
     assert list(content_violations("file", b"ghp_" + b"a" * 30)) == ["credential pattern"]
 
 
+@pytest.mark.parametrize("prefix", [b"", b"u/0/"])
+def test_private_drive_folder_links(prefix):
+    url = b"https://drive.google.com/drive/" + prefix + b"folders/" + b"fixture_drive_folder"
+    assert list(content_violations("README.md", url)) == ["Drive folder binding"]
+
+
+@pytest.mark.parametrize("key", [b"folder_id", b"drive_folder_id"])
+@pytest.mark.parametrize("style", [b"", b" |", b" >-", b" |2- # comment"])
+def test_multiline_drive_bindings(key, style):
+    field = b"drive:\r\n  " + key + b":" + style + b"\r\n"
+    assert list(content_violations("config.yml", field + b"    fixture_drive_folder\r\n")) == [
+        "Drive folder binding",
+    ]
+    assert list(content_violations("config.yml", field + b"    ...\r\n")) == []
+    assert list(content_violations("config.yml", field + b"  unrelated: value\r\n")) == []
+
+
 @pytest.mark.parametrize("name", ["x/a.sqlite3", "x/.env.production", "state/path", "x/history/a",
                                   "backups/plan.json", "transcripts/a", "summaries/a", "x/local.yml",
                                   "a.local.yml", "roadmap-state.json", "drive-cursor.json", "drift-report.json",

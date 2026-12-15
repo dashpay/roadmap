@@ -152,7 +152,7 @@ def read_snapshot(settings, repos, *, fetch=fetch_endpoint, now=None):
             stamp = timestamp(row.get("data_as_of")) if row.get("data_as_of") is not None else None
             if stamp is None or not oldest <= stamp[0] <= now:
                 snapshot.expired_repos.add(repo)
-            if stamp is not None and "repos" in timestamps and stamp != timestamps["repos"]:
+            elif repo not in snapshot.stale_repos and "repos" in timestamps and stamp != timestamps["repos"]:
                 mixed_repos.add(repo)
         if mixed_repos:
             failures.append("PR Hygiene repository timestamps differ from the snapshot: " + ", ".join(sorted(mixed_repos)))

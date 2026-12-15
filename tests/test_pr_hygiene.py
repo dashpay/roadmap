@@ -41,8 +41,9 @@ def test_rejects_per_repo_old_data_even_when_stale_false(platform):
     snapshot = read(platform, feed)
     assert "dashpay/platform" in snapshot.expired_repos
     assert snapshot.stale_repos == set()
-    assert snapshot.mixed_snapshots
+    assert snapshot.available and not snapshot.mixed_snapshots
     assert not snapshot.repo_available("dashpay/platform")
+    assert snapshot.repo_available("dashpay/tenderdash")
 
 
 @pytest.mark.parametrize("loc", ["repos", "prs"])
@@ -60,8 +61,9 @@ def test_detects_even_submicrosecond_difference_across_repos_and_endpoints(platf
 def test_stale_repo_and_absent_pr_are_not_clean(platform):
     feed = make_feed(platform)
     feed["people"]["stale_repos"] = ["Dashpay/Platform"]
+    feed["repos"]["repos"][0]["data_as_of"] = "2026-12-15T08:45:00Z"
     snapshot = read(platform, feed)
-    assert snapshot.available
+    assert snapshot.available and not snapshot.mixed_snapshots
     assert snapshot.lookup(("dashpay/platform", 1)) == (None, "pr_hygiene_unavailable")
     assert snapshot.lookup(("dashpay/tenderdash", 1)) == (None, "missing_from_pr_hygiene")
 

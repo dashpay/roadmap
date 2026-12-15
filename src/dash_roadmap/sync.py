@@ -129,12 +129,10 @@ def field_value(item, alias, kind, value):
 
 
 def epic_state(epic, issue, item, prs, complete):
-    def value(alias, initial):
-        if item is None:
-            return initial
-        return field_value(item, alias, "ProjectV2ItemFieldSingleSelectValue", "name")
+    def value(alias):
+        return field_value(item, alias, "ProjectV2ItemFieldSingleSelectValue", "name") if item is not None else None
 
-    health = value("health", epic["initial_health"])
+    health = value("health")
     reasons = set()
     for pr in prs:
         if pr["hygiene_status"] == "unknown":
@@ -158,7 +156,7 @@ def epic_state(epic, issue, item, prs, complete):
         "issue_url": issue_url(key_from_node(issue)) if issue else None,
         "project_item_id": item["id"] if item else None,
         "title": issue["title"] if issue else epic["title"], "release": epic["release"],
-        "gate": value("gate", epic["gate"]), "status": value("status", epic["initial_status"]),
+        "gate": value("gate") if item is not None else epic["gate"], "status": value("status"),
         "health": health, "derived_health": derived, "hygiene_complete": complete,
         "owners": epic["owners"], "linked_prs": prs, "pr_hygiene_summary": summary[:160],
         "blocked_reasons": sorted(reasons),
@@ -188,14 +186,13 @@ def gate_states(config, epics, now, sources_complete):
     return result
 
 
-def owner_states(config, epics, unmapped, hygiene, prs, sources_complete):
+def owner_states(config, epics, unmapped, hygiene, prs, prs_complete):
     owners, display = defaultdict(list), {}
     for epic in epics:
         for login in epic["owners"]:
             owners[login.casefold()].append(epic)
             display.setdefault(login.casefold(), login)
-    complete = (sources_complete and all(hygiene.repo_available(repo) for repo in config.repos)
-                and all(pr["hygiene_status"] != "unknown" for pr in prs))
+    complete = all(hygiene.repo_available(repo) for repo in config.repos)
     limits = {repo: hygiene.repo_data.get(repo, {}).get("slot_limit") for repo in config.repos}
     known_limits = {limit for limit in limits.values() if type(limit) is int and limit > 0}
     result = []
@@ -206,6 +203,9 @@ def owner_states(config, epics, unmapped, hygiene, prs, sources_complete):
         owes = {owed["pr"].lower() for owed in person.get("owes", [])
                 if owed["pr"].split("#")[0].lower() in config.repos}
         authored = [pr for pr in prs if (pr["author"] or "").casefold() == login]
+        lateness_complete = hygiene.available and prs_complete and all(
+            pr["hygiene_status"] != "unknown" for pr in authored
+        )
         result.append({
             "login": display[login], "owned_epics": sorted(epic["key"] for epic in roster),
             "owed_reviews_count": len(owes) if complete else None,
@@ -213,14 +213,14 @@ def owner_states(config, epics, unmapped, hygiene, prs, sources_complete):
             "slot_limit": next(iter(known_limits)) if complete and len(known_limits) == 1 else None,
             "slot_capped": any(type(limits[repo]) is int and limits[repo] > 0 and count >= limits[repo]
                                for repo, count in wip.items()) if complete else None,
-            "late_prs_count": sum(pr["lateness"] in LATE for pr in authored) if complete else None,
+            "late_prs_count": sum(pr["lateness"] in LATE for pr in authored) if lateness_complete else None,
             "unmapped_prs_authored": [pr["key"] for pr in unmapped if (pr["author"] or "").casefold() == login],
             "hygiene_available": complete,
         })
     return result
 
 
-def recommendations(config, epics, owners, unmapped, github_prs, full_hygiene):
+def recommendations(config, epics, owners, unmapped, github_prs, github_complete):
     actions = []
 
     def add(kind, priority, summary, *, epic_key=None, pr_keys=(), actors=()):
@@ -252,7 +252,7 @@ def recommendations(config, epics, owners, unmapped, github_prs, full_hygiene):
     for owner in owners:
         if owner["slot_capped"]:
             add("slot_capped", "medium", f"{owner['login']} has reached a review slot limit", actors=[owner["login"]])
-    if full_hygiene and len(unmapped) >= UNMAPPED_THRESHOLD:
+    if github_complete and len(unmapped) >= UNMAPPED_THRESHOLD:
         add("unmapped_prs", "low", f"Map {len(unmapped)} in-scope PRs to roadmap epics",
             pr_keys=[pr["key"] for pr in unmapped])
     ranks = {"high": 0, "medium": 1, "low": 2}
@@ -322,7 +322,8 @@ def sync(config, state, client, *, sync_project=False, apply=False, hygiene_read
         elif is_in_scope(config, identity[0], live):
             unmapped.append(pr)
 
-    scopes_complete = not github_errors and hygiene.available
+    github_complete = not github_errors
+    scopes_complete = github_complete and hygiene.available
     epics, summary_updates = [], []
     for key, epic in config.epics.items():
         issue = verified.get(key)
@@ -336,10 +337,10 @@ def sync(config, state, client, *, sync_project=False, apply=False, hygiene_read
             summary_updates.append({"epic_key": key, "item_id": item["id"],
                                     "value": record["pr_hygiene_summary"]})
 
-    owners = owner_states(config, epics, unmapped, hygiene, all_prs, scopes_complete)
+    prs_complete = not github_errors.keys() & config.repos.keys()
+    owners = owner_states(config, epics, unmapped, hygiene, all_prs, prs_complete)
     unknown = sum(pr["hygiene_status"] == "unknown" for pr in all_prs)
     missing = sum(pr.get("hygiene_error") == "missing_from_pr_hygiene" for pr in all_prs)
-    full_hygiene = scopes_complete and not unknown and all(hygiene.repo_available(repo) for repo in config.repos)
     snapshot = {
         "schema_version": 1, "team": config.team, "active_release": config.active_release,
         "active_gates": config.active_gates, "generated_at": isoformat(now), "project_url": config.project_url,
@@ -347,7 +348,7 @@ def sync(config, state, client, *, sync_project=False, apply=False, hygiene_read
                                            "missing_prs_count": missing},
         "releases": list(config.releases.values()), "gates": gate_states(config, epics, now, scopes_complete),
         "epics": epics, "owners": owners, "unmapped_prs": unmapped,
-        "recommended_actions": recommendations(config, epics, owners, unmapped, live_prs, full_hygiene),
+        "recommended_actions": recommendations(config, epics, owners, unmapped, live_prs, github_complete),
         "github_read_errors": github_errors,
     }
     state.write_json("roadmap-state.json", snapshot)

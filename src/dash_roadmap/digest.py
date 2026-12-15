@@ -83,14 +83,14 @@ def body_lines(state, markdown):
         detail = f"{safe(gate['epics_done'])}/{safe(gate['epics_total'])} done"
         if gate["target_date"]:
             detail += f", target {safe(gate['target_date'])}"
-        yield f"{bold}{safe(gate['name'])}{bold} · {detail}"
+        yield f"{bold}{safe(gate['name'])}{bold} · {detail}", True
         for epic in state["epics"]:
             if epic["gate"] == gate["name"]:
                 status = safe(epic["status"] or "Status unset")
                 health = safe(epic["derived_health"])
-                yield f"• {safe(epic['title'])} · {status} · {health}"
+                yield f"• {safe(epic['title'])} · {status} · {health}", False
     if state["recommended_actions"]:
-        yield f"{bold}Recommended actions{bold}"
+        yield f"{bold}Recommended actions{bold}", True
         for action in state["recommended_actions"]:
             prs = []
             for key in action["pr_keys"][:3]:
@@ -100,14 +100,14 @@ def body_lines(state, markdown):
             suffix = f" · {', '.join(prs)}" if prs else ""
             if action["actors"]:
                 suffix += f" · {', '.join(safe(actor) for actor in action['actors'])}"
-            yield f"• {safe(action['summary'])}{suffix}"
+            yield f"• {safe(action['summary'])}{suffix}", False
     if state["unmapped_prs"]:
-        yield f"{bold}Unmapped PRs ({len(state['unmapped_prs'])}){bold}"
+        yield f"{bold}Unmapped PRs ({len(state['unmapped_prs'])}){bold}", True
         for pr in state["unmapped_prs"]:
             url = canonical_pr_url(pr["key"])
             label = safe(pr["key"])
             reference = link(url, label, markdown) if url else label
-            yield f"• {reference} · {safe(pr['title'])} · {safe(pr['stage'] or 'unknown')}"
+            yield f"• {reference} · {safe(pr['title'])} · {safe(pr['stage'] or 'unknown')}", False
 
 
 def size(text):
@@ -133,18 +133,24 @@ def render(state, format_="slack", *, dashboard_url=DEFAULT_DASHBOARD):
     if budget < 0:
         raise ValueError("Digest header and footer exceed the message budget")
     selected, omitted = [], 0
-    for line in body_lines(state, markdown):
+    lines = body_lines(state, markdown)
+    for line, heading in lines:
         cost = size(line) + bool(selected)
-        if cost <= budget:
-            selected.append(line)
-            budget -= cost
-        else:
-            omitted += 1
+        if cost > budget:
+            omitted = 1 + sum(1 for _ in lines)
+            break
+        selected.append((line, heading))
+        budget -= cost
     if omitted:
+        while selected and selected[-1][1]:
+            heading, _ = selected.pop()
+            budget += size(heading) + bool(selected)
+            omitted += 1
         line = f"… {omitted} additional lines omitted"
         if size(line) + bool(selected) <= budget:
-            selected.append(line)
-    text = "\n\n".join([header, "\n".join(selected), footer] if selected else [header, footer])
+            selected.append((line, False))
+    middle = "\n".join(line for line, _ in selected)
+    text = "\n\n".join([header, middle, footer] if middle else [header, footer])
     if format_ == "json":
         return {"text": text, "parse": "none", "link_names": False, "unfurl_links": False, "unfurl_media": False}
     return text

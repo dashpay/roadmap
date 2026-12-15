@@ -17,8 +17,14 @@ SLACK_FIXTURES = {"tests/fixtures/synthetic-slack-ids.txt"}
 EMAIL = re.compile(rb"[A-Za-z0-9.!#$%&'*+/=?^_\x60{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 DRIVE = re.compile(
     rb"""(?im)(?<![\w-])(?:drive_folder_id|folder_id)["']?[ \t]*[:=][ \t]*"""
-    rb"""(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([A-Za-z0-9_.<>{}\x24-]+))"""
+    rb"""(?:"([^"\r\n]*)"|'([^'\r\n]*)'|((?!>[1-9+-]*[ \t]*(?:#|\r?$))[A-Za-z0-9_.<>{}\x24-]+))"""
 )
+DRIVE_MULTILINE = re.compile(
+    rb"""(?im)^(?P<indent> *)["']?(?:drive_folder_id|folder_id)["']?[ \t]*:[ \t]*"""
+    rb"""(?:[|>](?:[1-9][+-]?|[+-][1-9]?)?[ \t]*)?(?:#[^\r\n]*)?\r?\n"""
+    rb"""(?P<value>(?:(?P=indent) +[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)+)"""
+)
+DRIVE_URL = re.compile(rb"\bdrive\.google\.com/drive/(?:u/\d+/)?folders/[A-Za-z0-9_-]{10,}", re.IGNORECASE)
 PLACEHOLDER = re.compile(rb"(?:\.\.\.|null|none|placeholder|<[^>]+>|\$\{[^}]+\})", re.IGNORECASE)
 TOKEN = re.compile(
     rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -90,14 +96,29 @@ def entries(mode, remote=None, rows=()):
             yield from parse_entries(git("ls-tree", "-r", "-z", commit))
 
 
-def content_violations(path, data):
-    if path not in SLACK_FIXTURES and SLACK_ID.search(data):
-        yield "Slack ID"
+def has_drive_binding(data):
+    if DRIVE_URL.search(data):
+        return True
     for match in DRIVE.finditer(data):
         value = next(value.strip() for value in match.groups() if value is not None)
         if value and not PLACEHOLDER.fullmatch(value):
-            yield "Drive folder binding"
-            break
+            return True
+    for match in DRIVE_MULTILINE.finditer(data):
+        for line in match["value"].splitlines():
+            scalar = line.strip()
+            if scalar.startswith(b"#"):
+                continue
+            value = scalar.strip(b"""'" """).strip()
+            if value and not PLACEHOLDER.fullmatch(value):
+                return True
+    return False
+
+
+def content_violations(path, data):
+    if path not in SLACK_FIXTURES and SLACK_ID.search(data):
+        yield "Slack ID"
+    if has_drive_binding(data):
+        yield "Drive folder binding"
     if path != "LICENSE" and EMAIL.search(data):
         yield "email address"
     if TOKEN.search(data):

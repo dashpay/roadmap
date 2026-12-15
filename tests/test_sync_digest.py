@@ -187,11 +187,70 @@ def test_complete_sync_writes_only_changed_summary_and_preserves_human_clears(pl
     snapshot = state.read_json("roadmap-state.json")
     assert snapshot["pr_hygiene"]["available"] and snapshot["recommended_actions"][0]["kind"] == "merge_ready"
     assert len(snapshot["gates"]) == 9 and len(snapshot["epics"]) == 18
-    assert snapshot["owners"] and snapshot["active_gates"] == platform.active_gates
+    owner = next(row for row in snapshot["owners"] if row["login"] == "QuantumExplorer")
+    assert owner["owed_reviews_count"] == owner["active_prs"] == owner["late_prs_count"] == 0
+    assert owner["slot_limit"] == 5 and owner["slot_capped"] is False and owner["hygiene_available"]
+    assert snapshot["active_gates"] == platform.active_gates
     report = read(platform, state, github, feed, sync_project=True, apply=True)
     assert report["applied_summaries"] == [EPIC]
     github.write.assert_called_once_with("project", "item", "summary", {"text": plan["value"]})
     assert read(platform, state, github, feed, sync_project=True, apply=True)["summary_updates"] == []
+
+
+def test_missing_pr_only_invalidates_its_authors_lateness(platform, state):
+    github, feed = GitHub(platform), make_feed(platform)
+    unseen_pr = live_pr(PRIMARY, 6807)
+    known_pr = live_pr(PRIMARY, 300) | {"author": {"login": "shumkov"}}
+    github.repo_reads[PRIMARY] = [unseen_pr, known_pr]
+    feed["prs"]["prs"] = [hygiene_pr(PRIMARY, 300) | {"lateness": "late"}]
+    feed["people"]["people"] = [
+        {"login": "QuantumExplorer", "wip": {PRIMARY: 5}, "owes": [{"pr": f"{PRIMARY}#300"}]},
+        {"login": "shumkov", "wip": {PRIMARY: 2}, "owes": []},
+    ]
+    read(platform, state, github, feed)
+    snapshot = state.read_json("roadmap-state.json")
+    owners = {owner["login"]: owner for owner in snapshot["owners"]}
+    affected, other = owners["QuantumExplorer"], owners["shumkov"]
+    assert affected["hygiene_available"]
+    assert (affected["owed_reviews_count"], affected["active_prs"], affected["slot_limit"]) == (1, 5, 5)
+    assert affected["slot_capped"] is True and affected["late_prs_count"] is None
+    assert other["active_prs"] == 2 and other["late_prs_count"] == 1
+    assert any(action["kind"] == "slot_capped" and action["actors"] == ["QuantumExplorer"]
+               for action in snapshot["recommended_actions"])
+
+
+@pytest.mark.parametrize("incomplete_github", [False, True])
+def test_unmapped_recommendation_depends_on_github_not_hygiene(platform, state, incomplete_github):
+    github, feed = GitHub(platform), make_feed(platform)
+    github.repo_reads[PRIMARY] = [live_pr(PRIMARY, number) for number in range(200, 205)]
+    feed["people"]["generated_at"] = EXPIRED
+    if incomplete_github:
+        github.repo_reads[OTHER] = IncompleteReadError("missing nested PR page")
+    read(platform, state, github, feed)
+    actions = state.read_json("roadmap-state.json")["recommended_actions"]
+    unmapped = [action for action in actions if action["kind"] == "unmapped_prs"]
+    if incomplete_github:
+        assert unmapped == []
+    else:
+        assert len(unmapped) == 1 and len(unmapped[0]["pr_keys"]) == 5
+
+
+@pytest.mark.parametrize("incomplete_project", [False, True])
+def test_unattached_epics_do_not_count_seeded_status_as_progress(platform, state, incomplete_project):
+    github, feed = GitHub(platform), make_feed(platform)
+    key = "5.2/pq-identity-keys"
+    github.issue["body"] = f"<!-- dash-roadmap-epic: platform/{key} -->"
+    if incomplete_project:
+        github.project_items = Mock(side_effect=IncompleteReadError("incomplete project items"))
+    else:
+        github.project_items = Mock(return_value=[])
+    read(platform, state, github, feed)
+    epic = snapshot_epic(state, key)
+    assert epic["issue_number"] == 17 and epic["project_item_id"] is None
+    assert epic["status"] is None and epic["health"] is None
+    snapshot = state.read_json("roadmap-state.json")
+    gate = next(gate for gate in snapshot["gates"] if gate["name"] == epic["gate"])
+    assert (gate["epics_done"], gate["epics_total"]) == (0, 9)
 
 
 def test_digest_neutralizes_mrkdwn_and_retains_warning_and_canonical_links(platform, state):
@@ -226,3 +285,23 @@ def test_long_escaped_field_cannot_push_footer_or_warning_outside_budget(platfor
     assert len(text) < 3900
     assert "Warning:" in text and text.endswith("PR Hygiene dashboard>")
     assert "&amp;" * 100 not in text
+
+
+@pytest.mark.parametrize("format_", ["slack", "markdown"])
+def test_digest_stops_at_first_over_budget_line_and_drops_orphan_heading(platform, state, format_):
+    github, feed = GitHub(platform), make_feed(platform)
+    github.repo_reads[PRIMARY] = [
+        live_pr(PRIMARY, 200) | {"title": "&" * 1000},
+        live_pr(PRIMARY, 201) | {"title": "Later short title"},
+    ]
+    read(platform, state, github, feed)
+    snapshot = state.read_json("roadmap-state.json")
+    before = render(snapshot, format_)
+    assert "Unmapped PRs (2)" not in before
+    assert "Later short title" not in before
+    assert len(before.encode()) < 3900 and "PR Hygiene dashboard" in before
+
+    snapshot["unmapped_prs"].insert(0, snapshot["unmapped_prs"][1] | {"title": "First short title"})
+    after = render(snapshot, format_)
+    assert "Unmapped PRs (3)" in after and "First short title" in after
+    assert "Later short title" not in after
