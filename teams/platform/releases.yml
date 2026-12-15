@@ -1,0 +1,195 @@
+schema_version: 1
+team: platform
+active_release: "5.2"
+active_gates: ["5.2 Testing (Dec 15)", "5.2 Release"]
+releases:
+  - id: "5.2"
+    milestone: v5.2.0
+    protocol: 16
+    theme: PQAI and real-time
+    target_date: "2026-12-15"
+    gates:
+      - {name: "5.2 Testing (Dec 15)", target_date: "2026-12-15", blocking: true}
+      - {name: "5.2 Release", target_date: null, blocking: true}
+      - {name: "Core 25.0 (Jan)", target_date: "2027-01-31", blocking: false}
+      - {name: "Core 25.1 (Feb)", target_date: "2027-02-28", blocking: false}
+      - {name: Design / Unscheduled, target_date: null, blocking: false}
+  - id: "5.3"
+    milestone: v5.3.0
+    protocol: 17
+    theme: Markets and randomness
+    target_date: null
+    gates:
+      - {name: "5.3 (PV17)", target_date: null, blocking: true}
+  - id: "6.0"
+    milestone: v6.0.0
+    theme: Smart contracts (DashVM)
+    target_date: "2027-06-30"
+    gates:
+      - {name: "6.0 (DashVM)", target_date: "2027-06-30", blocking: true}
+  - id: "7.0"
+    milestone: v7.0.0
+    theme: Proof of Service
+    target_date: null
+    gates:
+      - {name: "7.0 Proof of Service", target_date: null, blocking: false}
+  - id: "8.0"
+    milestone: v8.0.0
+    theme: State Sync
+    target_date: null
+    gates:
+      - {name: "8.0 State Sync", target_date: null, blocking: false}
+
+epics:
+  - key: "5.2/pq-identity-keys"
+    title: "PQAI: Post-quantum identity keys (8 new key types)"
+    release: "5.2"
+    gate: "5.2 Testing (Dec 15)"
+    initial_status: "Done"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "ML-DSA-65, hashed ML-DSA-65, ML-DSA-44, SLH-DSA-SHA2-128s, ML-KEM-768/1024, P-384, and composite keys."
+  - key: "5.2/no-new-classical-keys"
+    title: "No new classical keys"
+    release: "5.2"
+    gate: "5.2 Testing (Dec 15)"
+    initial_status: "Done"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "New identity master keys must be post-quantum from PV16."
+  - key: "5.2/pq-addresses"
+    title: "Post-quantum addresses"
+    release: "5.2"
+    gate: "5.2 Testing (Dec 15)"
+    initial_status: "Done"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "Add P2PQKH and P2PQSH and stop receiving on P2PKH and P2SH."
+  - key: "5.2/emergency-switches"
+    title: "Emergency switches"
+    release: "5.2"
+    gate: "5.2 Testing (Dec 15)"
+    initial_status: "Done"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "Evonode one-block pause and shutdown at 1/4, 1/2, 2/3, and 3/4 thresholds."
+  - key: "5.2/big-signatures"
+    title: "Room for big signatures"
+    release: "5.2"
+    gate: "5.2 Testing (Dec 15)"
+    initial_status: "Done"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "Allow 65,535-byte transitions and large-key identities, with fees for hashing keys."
+  - key: "5.2/pq-tls"
+    title: "Post-quantum encrypted connections"
+    release: "5.2"
+    gate: "5.2 Testing (Dec 15)"
+    initial_status: "Done"
+    initial_health: "On Track"
+    owners: [shumkov]
+    summary: "Hybrid X25519 and ML-KEM-768 TLS on the evonode gateway."
+  - key: "5.2/realtime-and-contracts"
+    title: "Real-time and contract features"
+    release: "5.2"
+    gate: "5.2 Testing (Dec 15)"
+    initial_status: "Done"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "Live subscriptions, proofs of changes, typed definitions, internal schema validation, registration-only document permissions, and gzip DAPI."
+  - key: "5.2/wallets-and-sdks"
+    title: "Wallets and SDKs post-quantum support"
+    release: "5.2"
+    gate: "5.2 Testing (Dec 15)"
+    initial_status: "In review / testing"
+    initial_health: "On Track"
+    owners: [llbartekll, HashEngineering, romchornyi]
+    summary: "iOS and Android PQ identity registration, PQ master-key discovery, P2PQKH balance sync, and P-384, composite, and key-set signing."
+  - key: "5.2/pq-dashpay"
+    title: "DashPay with post-quantum identities"
+    release: "5.2"
+    gate: "5.2 Testing (Dec 15)"
+    initial_status: "In Progress"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "Move contact requests, private contact addresses, profiles, and invitations off secp256k1."
+  - key: "5.2/limits-and-fees-decisions"
+    title: "Limits and fees decisions"
+    release: "5.2"
+    gate: "5.2 Release"
+    initial_status: "Todo"
+    initial_health: "At Risk"
+    owners: [QuantumExplorer, shumkov]
+    summary: "Decide the identity key cap, who pays for hashing keys, and how clients check switches before signing."
+  - key: "5.2/mn-voting-keys-core250"
+    title: "Masternode voting keys"
+    release: "5.2"
+    gate: "Core 25.0 (Jan)"
+    initial_status: "Todo"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "ML-DSA-44 is merged. Voter identities, vote checks, SDKs, wallets, and Dashmate follow Core 25.0."
+  - key: "5.2/validator-sets-core251"
+    title: "Validator sets and proofs on the larger quorum curve"
+    release: "5.2"
+    gate: "Core 25.1 (Feb)"
+    initial_status: "Todo"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "Update Tenderdash, Drive, and all SDKs with Core 25.1."
+  - key: "5.2/pq-segwit-and-shielded-design"
+    title: "Platform SegWit and post-quantum shielded pool design"
+    release: "5.2"
+    gate: "Design / Unscheduled"
+    initial_status: "Todo"
+    initial_health: "On Track"
+    owners: [QuantumExplorer, shumkov]
+    summary: "Design Platform SegWit and a post-quantum shielded pool."
+  - key: "5.3/native-randomness"
+    title: "Native randomness"
+    release: "5.3"
+    gate: "5.3 (PV17)"
+    initial_status: "In review / testing"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "PV17 and the Tenderdash consensus v3 random beacon."
+  - key: "5.3/token-market"
+    title: "Token marketplace listings and history"
+    release: "5.3"
+    gate: "5.3 (PV17)"
+    initial_status: "In review / testing"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "Token marketplace listings and history in PV17."
+  - key: "6.0/dashvm-smart-contracts"
+    title: "DashVM smart contracts"
+    release: "6.0"
+    gate: "6.0 (DashVM)"
+    initial_status: "Todo"
+    initial_health: "On Track"
+    owners: [QuantumExplorer]
+    summary: "Smart contracts on DashVM, with a June 2027 target."
+  - key: "7.0/proof-of-service"
+    title: "Proof of Service"
+    release: "7.0"
+    gate: "7.0 Proof of Service"
+    initial_status: "Todo"
+    initial_health: "On Track"
+    owners: [shumkov]
+    summary: "Proof of Service for Dash Platform."
+  - key: "8.0/state-sync"
+    title: "State Sync"
+    release: "8.0"
+    gate: "8.0 State Sync"
+    initial_status: "In Progress"
+    initial_health: "On Track"
+    owners: [shumkov]
+    summary: "ABCI snapshots and GroveDB state sync."
+
+pr_overrides:
+  "dashpay/platform#6807": "5.2/pq-dashpay"
+  "dashpay/platform#6809": "5.2/pq-dashpay"
+  "dashpay/platform#5749": "5.3/native-randomness"
+  "dashpay/platform#5529": "5.3/token-market"
+  "dashpay/platform#4648": "8.0/state-sync"
+  "dashpay/platform#5292": "8.0/state-sync"

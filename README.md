@@ -1,2 +1,56 @@
-# roadmap
-Automated multi-team roadmap &amp; delivery manager for Dash (Platform, Core, Mobile)
+# Dash Roadmap Manager
+
+The CLI plans GitHub Projects setup, syncs roadmap metrics from GitHub and PR
+Hygiene, and renders digests from a local snapshot. Platform is configured in
+`teams/platform/`. See [the data contract](docs/SPEC.md) for the schemas.
+
+## Setup
+
+Install [uv](https://docs.astral.sh/uv/) and the [GitHub CLI](https://cli.github.com/).
+Use a GitHub account with read access to the project and repositories.
+
+```sh
+uv sync --dev
+git config core.hooksPath .githooks
+gh auth status
+```
+
+The hooks scan staged blobs and outgoing commit trees. CI also scans all
+tracked Git index blobs and runs lint and tests.
+
+## Read-only GitHub workflow
+
+```sh
+uv run dash-roadmap bootstrap --team platform --state-dir /tmp/dash-roadmap-dryrun
+uv run dash-roadmap sync --team platform --state-dir /tmp/dash-roadmap-dryrun
+uv run dash-roadmap digest --team platform --state-dir /tmp/dash-roadmap-dryrun --format slack
+```
+
+`bootstrap` reports the candidate drafts, field and milestone changes, and
+epics to create or attach. `sync` writes a local snapshot and reports any
+incomplete GitHub reads, missing PRs, or stale PR Hygiene feeds. `digest`
+renders Slack text, Markdown, or a Slack-ready JSON payload (`--format json`)
+from the saved snapshot.
+
+## Applying reviewed changes
+
+With appropriate GitHub permissions, `bootstrap --apply` applies field,
+milestone, and epic changes. Use `--write-archive-plan review.json` during a dry
+run to write the draft candidates under the team's `backups/` directory. After
+reviewing and removing entries you want to keep, pass
+`--apply --archive-plan backups/review.json` to archive the remaining
+eligible drafts. Bootstrap fills missing due dates on open milestones and
+requires `--update-due-dates` to replace existing due dates.
+
+`sync --sync-project` previews changes to the bot-owned PR Hygiene Summary
+field. Add `--apply` to write changed summaries for epics with complete data.
+
+## Runtime data
+
+The CLI stores runtime files under `$DASH_ROADMAP_STATE_DIR/teams/<team>/`.
+The default root is `~/.dash-roadmap`. Use the same state root for all
+bootstrap processes managing a team so they share its lock. Every state
+directory must be outside Git worktrees and repositories. Keep snapshots,
+archive plans, transcripts, private channel and folder IDs, and credentials
+out of Git. The state guard refuses symlinked files and directories. On
+macOS it recognizes the system-owned `/tmp` alias for `/private/tmp`.
