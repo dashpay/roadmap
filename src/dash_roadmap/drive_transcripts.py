@@ -636,6 +636,8 @@ def mirror(state, local, client, *, calendar_client, dry_run, reset_cursor, now)
                 except UnsafeStatePathError:
                     # The underlying message names the file, which carries the Drive file ID.
                     raise UnsafeStatePathError("Refusing to write transcript to unsafe state path") from None
+                except OSError:
+                    raise OSError("Failed to write transcript file") from None
                 entry = {"name": item["name"], "mime_type": item["mime_type"],
                          "modified_time": item["modified_time"],
                          "sha256": hashlib.sha256(text).hexdigest(), "saved_file": saved,

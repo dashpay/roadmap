@@ -1,3 +1,4 @@
+import functools
 import json
 from datetime import UTC, datetime
 from email.message import Message
@@ -422,6 +423,8 @@ def use_google(monkeypatch, google, titles="Platform Standup"):
     monkeypatch.setattr(cli, "DriveClient", lambda: DriveClient(token_provider=lambda: TOKEN, transport=google))
     monkeypatch.setattr(cli, "GoogleCalendarClient",
                         lambda: GoogleCalendarClient(token_provider=lambda: TOKEN, transport=google))
+    # Fixtures use fixed 2026 dates, so the lookback window must not follow the wall clock.
+    monkeypatch.setattr(cli, "fetch_transcripts", functools.partial(fetch_transcripts, now=NOW))
 
 
 def bot_safe(capsys, argv):
@@ -593,4 +596,25 @@ def test_symlinked_transcript_target_error_omits_the_file_id(state, tmp_path, ca
     assert "doc-secret-id" not in str(raised.value) and outside.read_text() == ""
     use_google(monkeypatch, google)
     assert cli.main(["fetch-transcripts", "--team", "platform", "--state-dir", root(state)]) == 2
+    assert "doc-secret-id" not in capsys.readouterr().err
+
+
+def test_transcript_write_os_errors_omit_the_file_id(state, capsys, monkeypatch):
+    from dash_roadmap.state_guard import StateGuard
+
+    original = StateGuard.write_bytes
+
+    def refuse(self, target, data):
+        if str(target).startswith("transcripts/"):
+            raise PermissionError(13, "Permission denied", f"/private/state/{target}")
+        return original(self, target, data)
+
+    monkeypatch.setattr(StateGuard, "write_bytes", refuse)
+    google = FakeGoogle([event("evt-1", "Platform Standup", doc_attachment("doc-secret-id"))],
+                        [drive_file("doc-secret-id", T1, mime=GOOGLE_DOC)], {"doc-secret-id": b"x"})
+    with pytest.raises(OSError) as raised:
+        run(state, google)
+    assert "doc-secret-id" not in str(raised.value) and raised.value.filename is None
+    use_google(monkeypatch, google)
+    assert cli.main(["fetch-transcripts", "--team", "platform", "--state-dir", root(state)]) == 1
     assert "doc-secret-id" not in capsys.readouterr().err
