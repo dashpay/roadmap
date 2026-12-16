@@ -159,6 +159,7 @@ def test_drive_search_block_parses_with_defaults(state):
     ({"query": "Standup", "name_prefix": "REPLACE_WITH_MEETING_TITLE"}, "name_prefix .*placeholder"),
     ({"query": "Standup", "account": "REPLACE_WITH_WORKSPACE_EMAIL"}, "account .*placeholder"),
     ({"query": "Standup", "account": "not-an-address"}, "account .*invalid shape"),
+    ({"query": "Standup", "account": "-x" + "@" + "example.invalid"}, "account must not start with '-'"),
     ({"query": "Standup", "mime_types": []}, "mime_types must be a list"),
     ({"query": "Standup", "mime_types": "text/plain"}, "mime_types must be a list"),
     ({"query": "Standup", "mime_types": ["not a mime"]}, "invalid MIME type"),
@@ -280,6 +281,49 @@ def test_search_rejects_unsafe_responses_without_echoing_them(response, message)
     with pytest.raises(OrcaDriveError, match=message) as raised:
         orca_client(fake).search(SEARCH, NOW)
     assert "rm -rf" not in str(raised.value) and "IGNORE" not in str(raised.value)
+
+
+def never_run(args):
+    raise AssertionError("the orca runner must not be invoked")
+
+
+@pytest.mark.parametrize("account", ["-x" + "@" + "example.invalid", "--json", "", 5])
+def test_dash_leading_account_never_reaches_orca(account):
+    client = OrcaDriveClient(account, runner=never_run, executable="orca-test")
+    with pytest.raises(OrcaDriveError, match="Invalid Orca drive account") as raised:
+        client.search(DriveSearchConfig(query="Platform standup"), NOW)
+    assert "example.invalid" not in str(raised.value)
+    with pytest.raises(OrcaDriveError, match="Invalid Orca drive account"):
+        client.read("doc-a")
+
+
+@pytest.mark.parametrize("query", ["-rf", "--account=other", "", None])
+def test_dash_leading_query_never_reaches_orca(query):
+    client = OrcaDriveClient(runner=never_run, executable="orca-test")
+    with pytest.raises(OrcaDriveError, match="Invalid Orca drive search query"):
+        client.search(DriveSearchConfig(query=query), NOW)
+
+
+@pytest.mark.parametrize("value", ["-doc", "--offset", "-"])
+def test_dash_leading_file_ids_never_reach_orca(value):
+    with pytest.raises(OrcaDriveError, match="invalid Drive file ID"):
+        OrcaDriveClient(runner=never_run, executable="orca-test").read(value)
+    fake = FakeOrca()
+    fake.responses[("search", "Platform standup", "--limit", "50")] = {
+        "ok": True, "result": {"files": [orca_file(value)]}}
+    with pytest.raises(OrcaDriveError, match="invalid Drive file ID"):
+        orca_client(fake).search(SEARCH, NOW)
+    assert len(fake.calls) == 1 and fake.reads() == []
+
+
+@pytest.mark.parametrize("token", ["-1", "--account"])
+def test_dash_leading_page_token_never_reaches_orca(token):
+    fake = FakeOrca()
+    fake.responses[("search", "Platform standup", "--limit", "50")] = {
+        "ok": True, "result": {"files": [], "nextPageToken": token}}
+    with pytest.raises(OrcaDriveError, match="invalid or repeated page token"):
+        orca_client(fake).search(SEARCH, NOW)
+    assert len(fake.calls) == 1
 
 
 def test_search_rejects_a_file_that_changes_between_pages():

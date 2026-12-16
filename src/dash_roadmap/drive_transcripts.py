@@ -490,9 +490,16 @@ def epoch_ms_time(value):
     return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{value % 1000:03d}Z"
 
 
+def orca_argument(value, label):
+    """A nonempty string that `orca` cannot read as an option; it has no `--` separator."""
+    if not isinstance(value, str) or not value or value.startswith("-"):
+        raise OrcaDriveError(f"Invalid Orca drive {label}")
+    return value
+
+
 def orca_file_id(value):
     try:
-        return file_id(validate_file_id(value))
+        return orca_argument(file_id(validate_file_id(value)), "file ID")
     except (UnsafeStatePathError, DriveError):
         raise OrcaDriveError("Orca returned an invalid Drive file ID") from None
 
@@ -507,7 +514,7 @@ class OrcaDriveClient:
 
     def command(self, *args):
         executable = self.executable or orca_executable()
-        account = ["--account", self.account] if self.account is not None else []
+        account = ["--account", orca_argument(self.account, "account")] if self.account is not None else []
         return [executable, "drive", *args, *account, "--json"]
 
     def call(self, *args):
@@ -530,7 +537,8 @@ class OrcaDriveClient:
         Every result page is read; entries are shaped like Drive folder listing entries.
         """
         time_min = now - timedelta(days=config.lookback_days)
-        args, files, tokens = ["search", config.query, "--limit", str(ORCA_SEARCH_LIMIT)], {}, set()
+        query = orca_argument(config.query, "search query")
+        args, files, tokens = ["search", query, "--limit", str(ORCA_SEARCH_LIMIT)], {}, set()
         for _ in range(MAX_ORCA_SEARCH_PAGES):
             result = self.call(*args)
             rows = result.get("files")
@@ -547,10 +555,11 @@ class OrcaDriveClient:
             token = result.get("nextPageToken")
             if token is None:
                 return sorted(files.values(), key=lambda item: (drive_time(item["modified_time"]), item["id"]))
-            if not isinstance(token, str) or not ORCA_PAGE_TOKEN.fullmatch(token) or token in tokens:
+            if (not isinstance(token, str) or not ORCA_PAGE_TOKEN.fullmatch(token) or token.startswith("-")
+                    or token in tokens):
                 raise OrcaDriveError("Orca drive returned an invalid or repeated page token")
             tokens.add(token)
-            args = ["search", config.query, "--limit", str(ORCA_SEARCH_LIMIT), "--page", token]
+            args = ["search", query, "--limit", str(ORCA_SEARCH_LIMIT), "--page", token]
         raise OrcaDriveError(f"Orca drive search exceeded {MAX_ORCA_SEARCH_PAGES} pages")
 
     @staticmethod

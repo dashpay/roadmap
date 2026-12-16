@@ -247,6 +247,9 @@ def parse_drive_search(search):
         values["mime_types"] = tuple(dict.fromkeys(types))
     if search.get("account") is not None:
         values["account"] = checked_id(search["account"], ACCOUNT_SHAPE, "drive_search.account", LOCAL_FILE)
+        if values["account"].startswith("-"):
+            # Passed to the provider CLI as an argument, so it must not look like an option.
+            raise LocalConfigError(f"{LOCAL_FILE}: drive_search.account must not start with '-'")
     if search.get("lookback_days") is not None:
         days = search["lookback_days"]
         if type(days) is not int or not 1 <= days <= MAX_LOOKBACK_DAYS:

@@ -180,7 +180,7 @@ that the bot never reads:
 uv run dash-roadmap sync --team platform --bot-safe
 uv run dash-roadmap fetch-transcripts --team platform --bot-safe
 uv run dash-roadmap drift --team platform --bot-safe
-uv run dash-roadmap digest --team platform --include-drift --format markdown --out-file latest-digest.md --bot-safe
+uv run dash-roadmap digest --team platform --include-drift --out-file latest-digest.md --bot-safe
 orca slack post slack:<team_id>:<channel_id> --text-file ~/.dash-roadmap/teams/platform/latest-digest.md --json
 ```
 
