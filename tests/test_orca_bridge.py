@@ -1,8 +1,12 @@
+import functools
 import hashlib
 import json
 import os
 import stat
+import threading
+import urllib.request
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import yaml
@@ -803,3 +807,79 @@ def test_from_env_keeps_a_custom_four_argument_transport(monkeypatch):
     assert llm.complete("s", "u") == "{}"
     assert DataOnlyLLM(LOCAL_LLM["DASH_ROADMAP_LLM_URL"], "k", "m", transport).complete("s", "u") == "{}"
     assert calls == [(LOCAL_LLM["DASH_ROADMAP_LLM_URL"], drift.MAX_RESPONSE_BYTES)] * 2 and seen == []
+
+
+class LoopbackLLM(BaseHTTPRequestHandler):
+    seen = []
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        LoopbackLLM.seen.append((self.path, {key.lower(): value for key, value in self.headers.items()},
+                                 json.loads(body)))
+        if self.path.endswith("/v1/messages"):
+            reply = {"content": [{"type": "text", "text": "{}"}], "stop_reason": "end_turn"}
+        else:
+            reply = REPLY
+        data = json.dumps(reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def loopback_llm(monkeypatch):
+    # A remote proxy that must never receive the key or the prompt.
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://198.51.100.10:8080")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    # macOS system proxy settings are consulted when no environment proxy matches; pin to the environment.
+    monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
+    LoopbackLLM.seen = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackLLM)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("path, header, value", [
+    ("/v1/chat/completions", "authorization", "Bearer loopback-key"),
+    ("/v1/messages", "x-api-key", "loopback-key"),
+])
+def test_loopback_http_llm_bypasses_environment_proxies(loopback_llm, path, header, value):
+    url = f"http://127.0.0.1:{loopback_llm}{path}"
+    llm = DataOnlyLLM(url, "loopback-key", "m", functools.partial(drift.http_post, timeout=3))
+    assert llm.complete("system", "private prompt") == "{}"
+    [(seen_path, headers, payload)] = LoopbackLLM.seen
+    assert seen_path == path and headers[header] == value
+    assert "private prompt" in json.dumps(payload)
+
+
+def test_only_loopback_http_disables_proxies(monkeypatch):
+    handlers = []
+
+    class Opener:
+        def open(self, request, timeout):
+            raise OSError("stop")
+
+    def opener(*given):
+        handlers.append(given)
+        return Opener()
+
+    monkeypatch.setattr(drift, "build_opener", opener)
+    for url in ("http://127.0.0.1:8318/v1/chat/completions", "https://llm.example.invalid/v1/messages"):
+        with pytest.raises(DriftError, match="LLM request failed"):
+            drift.http_post(url, {}, b"{}", 10, timeout=3)
+    direct, tls = handlers
+    proxies = [handler for handler in direct if isinstance(handler, urllib.request.ProxyHandler)]
+    assert len(proxies) == 1 and proxies[0].proxies == {}
+    assert [type(handler).__name__ for handler in tls] == ["RejectRedirects"]

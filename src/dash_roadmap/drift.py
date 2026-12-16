@@ -16,7 +16,7 @@ from http.client import HTTPException
 from typing import NamedTuple
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import Request, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
 from .drive_transcripts import (
     CURSOR,
@@ -382,8 +382,14 @@ def http_post(url, headers, body, limit, timeout=None):
     """POST to the LLM; without an explicit `timeout`, the process environment decides it."""
     request = Request(url, data=body, headers=headers, method="POST")
     timeout = llm_timeout() if timeout is None else timeout
+    parts = urlsplit(url)
+    handlers = [RejectRedirects()]
+    if parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS:
+        # Plain HTTP is accepted only for a local proxy; an environment proxy would carry the key and prompt
+        # off the host in clear text, so connect directly. HTTPS keeps the usual proxy handling.
+        handlers.insert(0, ProxyHandler({}))
     try:
-        with build_opener(RejectRedirects()).open(request, timeout=timeout) as response:
+        with build_opener(*handlers).open(request, timeout=timeout) as response:
             if response.status != 200:
                 raise DriftError(f"Unexpected LLM HTTP status: {response.status}")
             data = response.read(limit + 1)
