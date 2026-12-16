@@ -1,9 +1,10 @@
-"""Fetch meeting transcripts from a private Google Drive folder and Google Calendar attachments."""
+"""Fetch meeting transcripts from a private Google Drive folder, Google Calendar attachments, and Drive search."""
 
 import hashlib
 import json
 import os
 import re
+import subprocess
 from datetime import UTC, date, datetime, timedelta
 from http.client import HTTPException, IncompleteRead
 from pathlib import PurePosixPath
@@ -13,7 +14,7 @@ from urllib.request import Request, build_opener
 
 from .local_config import CALENDAR_ID_SHAPE, DRIVE_FOLDER_SHAPE, source_fingerprint
 from .pr_hygiene import RejectRedirects, timestamp
-from .state_guard import UnsafeStatePathError, component
+from .state_guard import UnsafeStatePathError, component, validate_file_id
 
 API = "https://www.googleapis.com/drive/v3"
 CALENDAR_API = "https://www.googleapis.com/calendar/v3"
@@ -47,6 +48,16 @@ METADATA_FIELDS = "id,name,mimeType,modifiedTime,size"
 EVENT_FIELDS = ("nextPageToken,items(id,status,summary,recurringEventId,start(date,dateTime),"
                 "attachments(fileId,fileUrl,mimeType,title))")
 CALENDAR_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
+ENV_ORCA = "ORCA_CLI_COMMAND"
+ORCA_TIMEOUT = 120
+# `orca drive search` returns at most 50 files per page.
+ORCA_SEARCH_LIMIT = 50
+MAX_ORCA_SEARCH_PAGES = 100
+MAX_ORCA_READ_PAGES = 2000
+MAX_ORCA_OUTPUT_BYTES = 16 * 1024 * 1024
+ORCA_PAGE_TOKEN = re.compile(r"[\x21-\x7e]{1,2048}", re.ASCII)
+# Epoch milliseconds from 2000-01-01 to 2200-01-01; anything else is not a real Drive timestamp.
+MIN_EPOCH_MS, MAX_EPOCH_MS = 946_684_800_000, 7_258_118_400_000
 DOC_URL = re.compile(r"https://docs\.google\.com/document/(?:u/[0-9]+/)?d/([A-Za-z0-9_-]+)(?:[/?#].*)?", re.ASCII)
 
 
@@ -68,6 +79,13 @@ class HTTPStatusError(DriveError):
 
 class CalendarError(DriveError):
     """Google Calendar events could not be read completely or safely."""
+
+
+class OrcaDriveError(DriveError):
+    """The `orca drive` CLI failed or returned data that is not safe to use.
+
+    Messages are fixed text: subprocess stderr, file names, and file IDs are never included.
+    """
 
 
 class SourceMismatchError(DriveError):
@@ -444,6 +462,135 @@ class GoogleCalendarClient:
         return matched, list(docs.values())
 
 
+def orca_executable(environ=None):
+    """The `orca` CLI path from `ORCA_CLI_COMMAND`, or `orca` on PATH; it is run without a shell."""
+    value = (os.environ if environ is None else environ).get(ENV_ORCA) or "orca"
+    if "\x00" in value or not value.strip():
+        raise OrcaDriveError(f"{ENV_ORCA} is invalid")
+    return value
+
+
+def run_orca(args, *, timeout=ORCA_TIMEOUT):
+    """Run the `orca` CLI with an exact argument list; stderr is discarded and never surfaced."""
+    try:
+        completed = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        raise OrcaDriveError("Orca drive command timed out") from None
+    except OSError:
+        raise OrcaDriveError("Orca drive command could not be started") from None
+    return completed.returncode, completed.stdout
+
+
+def epoch_ms_time(value):
+    """An RFC 3339 UTC timestamp for Orca's `modifiedAt` epoch milliseconds."""
+    if type(value) is not int or not MIN_EPOCH_MS <= value <= MAX_EPOCH_MS:
+        raise OrcaDriveError("Orca returned an invalid modifiedAt")
+    moment = datetime.fromtimestamp(value // 1000, UTC).replace(microsecond=(value % 1000) * 1000)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{value % 1000:03d}Z"
+
+
+def orca_file_id(value):
+    try:
+        return file_id(validate_file_id(value))
+    except (UnsafeStatePathError, DriveError):
+        raise OrcaDriveError("Orca returned an invalid Drive file ID") from None
+
+
+class OrcaDriveClient:
+    """Drive search and text reads through the local `orca drive` CLI, which owns the Google OAuth tokens."""
+
+    def __init__(self, account=None, *, runner=run_orca, executable=None):
+        self.account = account
+        self.runner = runner
+        self.executable = executable
+
+    def command(self, *args):
+        executable = self.executable or orca_executable()
+        account = ["--account", self.account] if self.account is not None else []
+        return [executable, "drive", *args, *account, "--json"]
+
+    def call(self, *args):
+        code, stdout = self.runner(self.command(*args))
+        if len(stdout) > MAX_ORCA_OUTPUT_BYTES:
+            raise OrcaDriveError(f"Orca drive output exceeds {MAX_ORCA_OUTPUT_BYTES} bytes")
+        if code != 0:
+            raise OrcaDriveError(f"Orca drive command failed with exit code {code if type(code) is int else '?'}")
+        try:
+            data = json.loads(stdout)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise OrcaDriveError("Orca drive returned invalid JSON") from None
+        if not isinstance(data, dict) or data.get("ok") is not True or not isinstance(data.get("result"), dict):
+            raise OrcaDriveError("Orca drive reported an error")
+        return data["result"]
+
+    def search(self, config, now):
+        """Matching files modified within the lookback window ending at `now`, sorted by (modifiedTime, id).
+
+        Every result page is read; entries are shaped like Drive folder listing entries.
+        """
+        time_min = now - timedelta(days=config.lookback_days)
+        args, files, tokens = ["search", config.query, "--limit", str(ORCA_SEARCH_LIMIT)], {}, set()
+        for _ in range(MAX_ORCA_SEARCH_PAGES):
+            result = self.call(*args)
+            rows = result.get("files")
+            if not isinstance(rows, list):
+                raise OrcaDriveError("Orca drive returned an invalid file listing")
+            for row in rows:
+                item = self.listed(row)
+                moment = drive_time(item["modified_time"])[0]
+                if not time_min <= moment <= now or not config.matches(item["name"], item["mime_type"]):
+                    continue
+                if item["id"] in files and files[item["id"]] != item:
+                    raise OrcaDriveError("Orca drive listing changed during pagination; retry")
+                files[item["id"]] = item
+            token = result.get("nextPageToken")
+            if token is None:
+                return sorted(files.values(), key=lambda item: (drive_time(item["modified_time"]), item["id"]))
+            if not isinstance(token, str) or not ORCA_PAGE_TOKEN.fullmatch(token) or token in tokens:
+                raise OrcaDriveError("Orca drive returned an invalid or repeated page token")
+            tokens.add(token)
+            args = ["search", config.query, "--limit", str(ORCA_SEARCH_LIMIT), "--page", token]
+        raise OrcaDriveError(f"Orca drive search exceeded {MAX_ORCA_SEARCH_PAGES} pages")
+
+    @staticmethod
+    def listed(row):
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str) or not isinstance(
+                row.get("mimeType"), str):
+            raise OrcaDriveError("Orca drive returned an invalid file entry")
+        return {"id": orca_file_id(row.get("id")), "name": row["name"], "mime_type": row["mimeType"],
+                "modified_time": epoch_ms_time(row.get("modifiedAt")), "size": None}
+
+    def read(self, identifier):
+        """UTF-8 text of one file, following `nextOffset` pages up to `MAX_BYTES` in total."""
+        identifier = orca_file_id(identifier)
+        parts, total, offset, offsets = [], 0, None, set()
+        for _ in range(MAX_ORCA_READ_PAGES):
+            args = ["read", identifier] if offset is None else ["read", identifier, "--offset", str(offset)]
+            result = self.call(*args)
+            text = result.get("text")
+            if not isinstance(text, str):
+                raise OrcaDriveError("Orca drive returned invalid file text")
+            try:
+                data = text.encode("utf-8")
+            except UnicodeEncodeError:
+                raise OrcaDriveError("Orca drive returned invalid file text") from None
+            total += len(data)
+            if total > MAX_BYTES:
+                raise TooLargeError(f"Orca drive text exceeds {MAX_BYTES} bytes")
+            parts.append(data)
+            following = result.get("nextOffset")
+            if type(following) is not int:
+                if following is not None:
+                    raise OrcaDriveError("Orca drive returned an invalid nextOffset")
+                return b"".join(parts)
+            if following in offsets or following <= (offset or 0):
+                raise OrcaDriveError("Orca drive returned a repeated or backward nextOffset")
+            offsets.add(following)
+            offset = following
+        raise OrcaDriveError(f"Orca drive read exceeded {MAX_ORCA_READ_PAGES} pages")
+
+
 def supported(item):
     if item["mime_type"] == GOOGLE_DOC:
         return True
@@ -531,18 +678,20 @@ def summary(item, **extra):
             "modified_time": item["modified_time"]} | extra
 
 
-def fetch_transcripts(state, local, client, *, calendar_client=None, dry_run=False, reset_cursor=False, now=None):
+def fetch_transcripts(state, local, client, *, calendar_client=None, search_client=None, dry_run=False,
+                      reset_cursor=False, now=None):
     """Incrementally mirror supported transcripts into `transcripts/<file_id>.txt`.
 
     Sources are the configured Drive folder (watermarked by `modifiedTime`), Google Docs
-    attached to matching Calendar events (re-fetched when their `modifiedTime` advances), or
-    both; a file found by both is fetched once. The cursor is bound to the Drive folder and the
-    source fingerprint. `reset_cursor` discards it, so files fetched for a previous source are
+    attached to matching Calendar events, and files found by a `drive_search` provider (both
+    re-fetched when their `modifiedTime` advances), in any combination; a file found by several
+    sources is fetched once. The cursor is bound to the Drive folder and the source fingerprint. `reset_cursor` discards it, so files fetched for a previous source are
     no longer tracked and drift analysis ignores them. A real run holds the team's exclusive
     lock from reading the cursor to writing it, so concurrent runs cannot interleave
     transcripts and watermarks; a dry run writes nothing and takes no lock.
     """
-    options = {"calendar_client": calendar_client, "reset_cursor": reset_cursor, "now": now or datetime.now(UTC)}
+    options = {"calendar_client": calendar_client, "search_client": search_client, "reset_cursor": reset_cursor,
+               "now": now or datetime.now(UTC)}
     if dry_run:
         return mirror(state, local, client, dry_run=True, **options)
     with state.lock(LOCK):
@@ -580,7 +729,28 @@ def calendar_items(local, client, calendar_client, listing, cursor, now, report)
     return items, pending
 
 
-def mirror(state, local, client, *, calendar_client, dry_run, reset_cursor, now):
+def tracked_pending(items, cursor):
+    """Files tracked per ID that are new or whose `modifiedTime` advanced since they were fetched."""
+    pending = []
+    for item in items:
+        known = cursor["files"].get(item["id"])
+        if known is None or drive_time(item["modified_time"]) > drive_time(known["modified_time"]):
+            pending.append(item)
+    return pending
+
+
+def search_items(local, search_client, found, cursor, now, report):
+    """Drive search matches not already found by another source, plus those that need fetching."""
+    if local.drive_search is None:
+        return [], []
+    if search_client is None:
+        raise OrcaDriveError("An Orca drive client is required for the drive_search source")
+    items = [item for item in search_client.search(local.drive_search, now) if item["id"] not in found]
+    report["search_files"] = len(items)
+    return items, tracked_pending(items, cursor)
+
+
+def mirror(state, local, client, *, calendar_client, search_client, dry_run, reset_cursor, now):
     team = local.team
     local.require_transcript_source()
     folder, fingerprint = local.drive_folder, local.source_fingerprint
@@ -598,8 +768,11 @@ def mirror(state, local, client, *, calendar_client, dry_run, reset_cursor, now)
                or (drive_time(item["modified_time"]) == watermark and item["id"] not in seen)]
     report = {"team": team, "dry_run": dry_run, "fetched": [], "would_fetch": [], "skipped": []}
     attached, attached_pending = calendar_items(local, client, calendar_client, listing, cursor, now, report)
-    listed = len(listing) + len(attached)
-    report |= {"listed": listed, "already_processed": listed - len(pending) - len(attached_pending)}
+    found = {item["id"] for item in (*listing, *attached)}
+    searched, searched_pending = search_items(local, search_client, found, cursor, now, report)
+    listed = len(listing) + len(attached) + len(searched)
+    report |= {"listed": listed,
+               "already_processed": listed - len(pending) - len(attached_pending) - len(searched_pending)}
     docs_api = local.calendar is not None and local.calendar.docs_api
 
     def advance(item):
@@ -610,7 +783,7 @@ def mirror(state, local, client, *, calendar_client, dry_run, reset_cursor, now)
             seen.clear()
         seen.add(item["id"])
 
-    def process(item, attached=False):
+    def process(item, attached=False, download=None):
         if not supported(item):
             report["skipped"].append(summary(item, reason="unsupported file type"))
         elif item["size"] is not None and item["size"] > MAX_BYTES:
@@ -619,7 +792,8 @@ def mirror(state, local, client, *, calendar_client, dry_run, reset_cursor, now)
             report["would_fetch"].append(summary(item))
         else:
             try:
-                text = normalize(client.download(item, docs_api=docs_api))
+                raw = download(item["id"]) if download else client.download(item, docs_api=docs_api)
+                text = normalize(raw)
             except HTTPStatusError as exc:
                 # A Calendar-only attachment the account cannot export stays retryable and blocks nothing.
                 if not attached or exc.status not in INACCESSIBLE_STATUSES:
@@ -657,6 +831,9 @@ def mirror(state, local, client, *, calendar_client, dry_run, reset_cursor, now)
         for item in attached_pending:
             # Attached docs are tracked per file, so they never move the Drive folder watermark.
             changed = process(item, attached=True) or changed
+        for item in searched_pending:
+            # Search results are tracked per file as well; a failed read aborts the run.
+            changed = process(item, download=search_client.read) or changed
     finally:
         if changed:
             cursor["last_modified_time"] = since

@@ -22,6 +22,12 @@ CALENDAR_ID_SHAPE = re.compile(r"primary|[A-Za-z0-9._%+-]{1,128}@[A-Za-z0-9-]{1,
                                re.ASCII)
 RECURRING_EVENT_SHAPE = re.compile(r"[A-Za-z0-9_]{5,1024}", re.ASCII)
 MAX_TITLE_PATTERN = 200
+MAX_SEARCH_TEXT = 200
+MAX_SEARCH_MIME_TYPES = 20
+DRIVE_SEARCH_PROVIDERS = ("orca",)
+GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
+MIME_TYPE_SHAPE = re.compile(r"[a-z0-9][a-z0-9.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}", re.ASCII)
+ACCOUNT_SHAPE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,8}", re.ASCII)
 MAX_CALENDAR_FILTERS = 50
 DEFAULT_LOOKBACK_DAYS = 30
 MAX_LOOKBACK_DAYS = 365
@@ -34,6 +40,8 @@ FINGERPRINT_FOLDER = "drive_folder_id"
 FINGERPRINT_CALENDAR = "calendar_id"
 FINGERPRINT_TITLES = "title_patterns"
 FINGERPRINT_EVENTS = "recurring_event_ids"
+# Present only when a `drive_search` source is configured, so older fingerprints stay unchanged.
+FINGERPRINT_SEARCH = "drive_search"
 
 
 class LocalConfigError(ConfigError):
@@ -61,11 +69,42 @@ class CalendarConfig:
         return any(pattern.casefold() in folded for pattern in self.title_patterns)
 
 
-def source_fingerprint(drive_folder, calendar):
+@dataclass(frozen=True)
+class DriveSearchConfig:
+    """Drive files found by a search through a local provider (currently the `orca` CLI).
+
+    A file matches when its MIME type is listed, its name starts with `name_prefix`
+    (case-insensitive, when set), and it was modified within the last `lookback_days`.
+    """
+
+    query: str
+    provider: str = "orca"
+    name_prefix: str | None = None
+    mime_types: tuple[str, ...] = (GOOGLE_DOC_MIME,)
+    account: str | None = None
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS
+
+    def matches(self, name, mime_type):
+        if mime_type not in self.mime_types:
+            return False
+        return self.name_prefix is None or name.casefold().startswith(self.name_prefix.casefold())
+
+    def canonical(self):
+        return {
+            "provider": self.provider,
+            "query": self.query.casefold(),
+            "name_prefix": self.name_prefix.casefold() if self.name_prefix is not None else None,
+            "mime_types": sorted(set(self.mime_types)),
+            "account": self.account.casefold() if self.account is not None else None,
+        }
+
+
+def source_fingerprint(drive_folder, calendar, drive_search=None):
     """SHA-256 of the canonical transcript-source configuration.
 
     Cursors and drift reports record it so transcripts and findings from one source
-    configuration are never presented as evidence for another.
+    configuration are never presented as evidence for another. `lookback_days` and
+    `docs_api` only bound or shape reads, so they are not part of it.
     """
     canonical = {
         FINGERPRINT_FOLDER: drive_folder,
@@ -73,6 +112,8 @@ def source_fingerprint(drive_folder, calendar):
         FINGERPRINT_TITLES: sorted({pattern.casefold() for pattern in calendar.title_patterns}) if calendar else [],
         FINGERPRINT_EVENTS: sorted(set(calendar.recurring_event_ids)) if calendar else [],
     }
+    if drive_search is not None:
+        canonical[FINGERPRINT_SEARCH] = drive_search.canonical()
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("ascii")).hexdigest()
 
@@ -86,17 +127,18 @@ class LocalConfig:
     drive_folder: str | None = None
     account_hint: str | None = None
     calendar: CalendarConfig | None = None
+    drive_search: DriveSearchConfig | None = None
 
     @property
     def source_fingerprint(self):
-        return source_fingerprint(self.drive_folder, self.calendar)
+        return source_fingerprint(self.drive_folder, self.calendar, self.drive_search)
 
     def require_transcript_source(self):
-        if self.drive_folder is None and self.calendar is None:
+        if self.drive_folder is None and self.calendar is None and self.drive_search is None:
             raise LocalConfigError(
-                f"No transcript source configured for team {self.team}: set drive.folder_id or a calendar "
-                f"block in $DASH_ROADMAP_STATE_DIR/teams/{self.team}/{LOCAL_FILE}, or export {ENV_DRIVE} "
-                f"or {ENV_CALENDAR} with {ENV_CALENDAR_TITLES}"
+                f"No transcript source configured for team {self.team}: set drive.folder_id, a calendar "
+                f"block, or a drive_search block in $DASH_ROADMAP_STATE_DIR/teams/{self.team}/{LOCAL_FILE}, "
+                f"or export {ENV_DRIVE} or {ENV_CALENDAR} with {ENV_CALENDAR_TITLES}"
             )
 
     def require_drive_folder(self):
@@ -171,6 +213,49 @@ def parse_calendar(calendar):
     return values
 
 
+def search_text(value, label):
+    """A printable search term or name prefix; the message names the field, never the value."""
+    if not isinstance(value, str) or PLACEHOLDER.fullmatch(value.strip()):
+        raise LocalConfigError(f"{label} in {LOCAL_FILE} is a placeholder or not a string; replace it with real text")
+    text = value.strip()
+    if not text or len(text) > MAX_SEARCH_TEXT or not text.isprintable():
+        raise LocalConfigError(f"{label} in {LOCAL_FILE} must be 1 to {MAX_SEARCH_TEXT} printable characters")
+    return text
+
+
+def parse_drive_search(search):
+    mapping(search, "drive_search", ("query",), ("provider", "name_prefix", "mime_types", "account",
+                                                 "lookback_days"))
+    values = {}
+    provider = search.get("provider", "orca")
+    if provider not in DRIVE_SEARCH_PROVIDERS:
+        raise LocalConfigError(f"{LOCAL_FILE}: drive_search.provider must be one of {list(DRIVE_SEARCH_PROVIDERS)}")
+    values["provider"] = provider
+    values["query"] = search_text(search["query"], "drive_search.query")
+    if values["query"].startswith("-"):
+        # The provider CLI has no `--` separator, so a leading dash would be read as an option.
+        raise LocalConfigError(f"{LOCAL_FILE}: drive_search.query must not start with '-'")
+    if search.get("name_prefix") is not None:
+        values["name_prefix"] = search_text(search["name_prefix"], "drive_search.name_prefix")
+    if search.get("mime_types") is not None:
+        types = search["mime_types"]
+        if not isinstance(types, list) or not types or len(types) > MAX_SEARCH_MIME_TYPES:
+            raise LocalConfigError(f"{LOCAL_FILE}: drive_search.mime_types must be a list of 1 to "
+                                   f"{MAX_SEARCH_MIME_TYPES} MIME types")
+        if not all(isinstance(value, str) and MIME_TYPE_SHAPE.fullmatch(value) for value in types):
+            raise LocalConfigError(f"{LOCAL_FILE}: drive_search.mime_types has an invalid MIME type")
+        values["mime_types"] = tuple(dict.fromkeys(types))
+    if search.get("account") is not None:
+        values["account"] = checked_id(search["account"], ACCOUNT_SHAPE, "drive_search.account", LOCAL_FILE)
+    if search.get("lookback_days") is not None:
+        days = search["lookback_days"]
+        if type(days) is not int or not 1 <= days <= MAX_LOOKBACK_DAYS:
+            raise LocalConfigError(f"{LOCAL_FILE}: drive_search.lookback_days must be an integer from 1 to "
+                                   f"{MAX_LOOKBACK_DAYS}")
+        values["lookback_days"] = days
+    return DriveSearchConfig(**values)
+
+
 def yaml_error(exc):
     """Describe a parse failure by class and line only; YAML messages quote private file content."""
     if isinstance(exc, ConfigError):
@@ -197,7 +282,7 @@ def parse(text, team):
         data = yaml.load(text, Loader=UniqueLoader)
     except (yaml.YAMLError, ConfigError) as exc:
         raise LocalConfigError(yaml_error(exc)) from None
-    mapping(data, "the document", ("schema_version", "team"), ("slack", "drive", "calendar"))
+    mapping(data, "the document", ("schema_version", "team"), ("slack", "drive", "calendar", "drive_search"))
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise LocalConfigError(f"{LOCAL_FILE}: expected schema_version 1")
     if data["team"] != team:
@@ -232,6 +317,9 @@ def parse(text, team):
     calendar = data.get("calendar")
     if calendar is not None:
         values["calendar"] = parse_calendar(calendar)
+    search = data.get("drive_search")
+    if search is not None:
+        values["drive_search"] = parse_drive_search(search)
     return values
 
 

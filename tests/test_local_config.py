@@ -191,7 +191,7 @@ def test_calendar_env_alone_configures_the_source(state):
 
 
 def test_require_transcript_source_names_every_option(state):
-    with pytest.raises(LocalConfigError, match=f"drive.folder_id or a calendar.*{ENV_DRIVE}.*{ENV_CALENDAR}"):
+    with pytest.raises(LocalConfigError, match=f"drive.folder_id, a calendar block, or a drive_search block.*{ENV_DRIVE}.*{ENV_CALENDAR}"):
         load_local(state, environ={}).require_transcript_source()
 
 

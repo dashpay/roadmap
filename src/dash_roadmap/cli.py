@@ -35,6 +35,8 @@ from .drive_transcripts import (
     DriveError,
     FolderMismatchError,
     GoogleCalendarClient,
+    OrcaDriveClient,
+    OrcaDriveError,
     SourceMismatchError,
     TooLargeError,
     fetch_transcripts,
@@ -43,12 +45,14 @@ from .github_client import GitHubClient, IncompleteReadError
 from .local_config import LocalConfigError, load_local
 from .repo_guard import scan
 from .slack import SlackError, post_digest, slack_token
-from .state_guard import StateGuard, UnsafeStatePathError
+from .state_guard import StateGuard, UnsafeStatePathError, validate_file_id
 from .sync import sync
 
 # Exit codes: 0 success, 1 failure (no new snapshot for sync), 2 unsafe state path or configuration,
 # 3 sync completed and wrote a snapshot but some GitHub or PR Hygiene data was incomplete.
 EXIT_PARTIAL = 3
+# `digest --out-file` writes only these text files, so it can never replace a state file.
+OUT_FILE_SUFFIXES = (".md", ".txt")
 # Ordered most specific first; `--bot-safe` reports only these codes.
 ERROR_CODES = (
     (UnsafeStatePathError, "unsafe_state_path"),
@@ -57,6 +61,7 @@ ERROR_CODES = (
     ((FolderMismatchError, DriftFolderMismatchError), "drive_folder_mismatch"),
     ((SourceMismatchError, DriftSourceMismatchError), "source_mismatch"),
     (CalendarError, "calendar_api_error"),
+    (OrcaDriveError, "orca_drive_error"),
     (TooLargeError, "drive_too_large"),
     (DriveError, "drive_error"),
     (StaleDriftError, "drift_stale_snapshot"),
@@ -92,8 +97,8 @@ def parser(bot_safe=False):
         "bootstrap": "Plan canonical Project fields, milestones, and epics",
         "sync": "Write a roadmap snapshot from GitHub and PR Hygiene",
         "digest": "Render a local snapshot",
-        "fetch-transcripts": "Mirror new meeting transcripts from the private Google Drive folder "
-                             "and Google Docs attached to matching Calendar events",
+        "fetch-transcripts": "Mirror new meeting transcripts from the private Google Drive folder, "
+                             "Google Docs attached to matching Calendar events, and Drive search",
         "drift": "Verify evidence-grounded drift findings against the local snapshot",
     } | COMMANDS).items():
         sub = commands.add_parser(name, help=help_, allow_abbrev=False)
@@ -110,7 +115,8 @@ def parser(bot_safe=False):
                                       help="Write a JSON candidate plan under the team's backups directory")
     options["bootstrap"].add_argument("--update-due-dates", action="store_true")
     options["sync"].add_argument("--sync-project", action="store_true")
-    options["digest"].add_argument("--format", choices=("slack", "markdown", "json"), default="slack")
+    options["digest"].add_argument("--format", choices=("slack", "markdown", "json"),
+                                   help="Output format (default: slack, or markdown with --out-file)")
     options["digest"].add_argument("--include-drift", action="store_true",
                                    help="Add re-verified findings from drift-report.json")
     delivery = options["digest"].add_mutually_exclusive_group()
@@ -118,6 +124,9 @@ def parser(bot_safe=False):
                           help="Print only a status code and integer counts (no untrusted text)")
     delivery.add_argument("--post-slack", action="store_true",
                           help="Post the Slack digest to slack.channel_id and print only delivery status")
+    delivery.add_argument("--out-file", metavar="FILENAME",
+                          help="Write the rendered digest to FILENAME (.md or .txt) in the team state directory "
+                               "and print only its status and size")
     options["fetch-transcripts"].add_argument("--dry-run", action="store_true",
                                               help="Count files to fetch without downloading or moving the cursor")
     options["fetch-transcripts"].add_argument("--reset-cursor", action="store_true",
@@ -150,7 +159,7 @@ def output(result):
 
 def bot_safe_supported(args):
     if args.command == "digest":
-        return args.summary_only or args.post_slack
+        return args.summary_only or args.post_slack or args.out_file is not None
     if args.command == "sync":
         return not args.sync_project
     return args.command in {"fetch-transcripts", "drift"}
@@ -165,6 +174,14 @@ def sync_summary(result):
     return {"team": result["team"], "status": "partial" if partial else "complete",
             **{key: result[key] for key in ("open_prs", "linked_prs", "unmapped_prs", "unknown_prs", "epics")},
             "github_read_errors": len(result["github_read_errors"])}
+
+
+def out_file_name(value):
+    """A plain `.md` or `.txt` filename directly inside the team root; never a path or a hidden file."""
+    name = validate_file_id(value)
+    if name.startswith(".") or not name.lower().endswith(OUT_FILE_SUFFIXES):
+        raise UnsafeStatePathError("--out-file must be a plain .md or .txt filename")
+    return name
 
 
 def main(argv=None):
@@ -240,13 +257,15 @@ def main(argv=None):
         elif args.command == "fetch-transcripts":
             local = load_local(state)
             calendar = GoogleCalendarClient() if local.calendar is not None else None
-            report = fetch_transcripts(state, local, DriveClient(), calendar_client=calendar, dry_run=args.dry_run,
-                                       reset_cursor=args.reset_cursor)
+            search = OrcaDriveClient(local.drive_search.account) if local.drive_search is not None else None
+            report = fetch_transcripts(state, local, DriveClient(), calendar_client=calendar, search_client=search,
+                                       dry_run=args.dry_run, reset_cursor=args.reset_cursor)
             # File names and event titles are untrusted Google text, so only counts reach stdout.
             emit({"team": report["team"], "status": "ok", "dry_run": report["dry_run"],
                     "listed": report["listed"], "already_processed": report["already_processed"],
                     **{key: len(report[key]) for key in ("fetched", "would_fetch", "skipped")},
-                    **{key: report[key] for key in ("calendar_events", "calendar_docs") if key in report},
+                    **{key: report[key] for key in ("calendar_events", "calendar_docs", "search_files")
+                       if key in report},
                     "last_modified_time": report["last_modified_time"]})
         elif args.command == "drift":
             snapshot = load_snapshot(state, args.team, config)
@@ -260,8 +279,12 @@ def main(argv=None):
                     "dry_run": result["dry_run"], "written": result["written"],
                     "findings": result["findings"], "rejected_findings": rejected})
         else:
-            if args.post_slack and args.format != "slack":
+            format_ = args.format or ("markdown" if args.out_file is not None else "slack")
+            if args.post_slack and format_ != "slack":
                 command.error("--post-slack sends the Slack format")
+            if args.out_file is not None and format_ == "json":
+                command.error("--out-file writes the markdown or slack format")
+            out_file = out_file_name(args.out_file) if args.out_file is not None else None
             snapshot = load_snapshot(state, args.team, config)
             local = load_local(state) if args.include_drift or args.post_slack else None
             drift = (load_verified_drift(snapshot, state, local.drive_folder, local.source_fingerprint)
@@ -273,8 +296,15 @@ def main(argv=None):
                 channel = local.require_slack_channel()
                 payload = render(snapshot, "json", dashboard_url=dashboard, drift=drift)
                 emit(post_digest(payload, channel, slack_token()))
+            elif out_file is not None:
+                text = render(snapshot, format_, dashboard_url=dashboard, drift=drift)
+                counts = summary(snapshot, drift)
+                state.write_text(out_file, text + "\n")
+                # The digest quotes untrusted titles and drift prose, so only its size is reported.
+                emit({"team": counts["team"], "status": counts["status"], "chars": len(text),
+                      "out_file": out_file, "warnings_count": counts["warnings_count"]})
             else:
-                output(render(snapshot, args.format, dashboard_url=dashboard, drift=drift))
+                output(render(snapshot, format_, dashboard_url=dashboard, drift=drift))
         return 0
     except (UnsafeStatePathError, ConfigError) as exc:
         return fail(exc, 2)

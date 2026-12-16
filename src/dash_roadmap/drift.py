@@ -58,6 +58,7 @@ ENV_URL = "DASH_ROADMAP_LLM_URL"
 ENV_KEY = "DASH_ROADMAP_LLM_API_KEY"
 ENV_MODEL = "DASH_ROADMAP_LLM_MODEL"
 ANTHROPIC_VERSION = "2023-06-01"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 class DriftError(ValueError):
@@ -349,9 +350,13 @@ def load_verified_drift(state, guard, folder, fingerprint=None):
 
 def llm_shape(url):
     parts = urlsplit(url) if isinstance(url, str) else None
-    if (parts is None or parts.scheme != "https" or not parts.hostname or parts.username or parts.password
-            or parts.query or parts.fragment):
-        raise DriftError(f"{ENV_URL} must be an HTTPS URL without credentials, query, or fragment")
+    hostname = parts.hostname if parts is not None else None
+    # Plain HTTP never leaves the host when it targets a loopback proxy; everything else needs TLS.
+    secure = parts is not None and (parts.scheme == "https"
+                                    or (parts.scheme == "http" and hostname in LOOPBACK_HOSTS))
+    if (not secure or not hostname or parts.username or parts.password or parts.query or parts.fragment):
+        raise DriftError(f"{ENV_URL} must be an HTTPS URL (or HTTP on a loopback host) without credentials, "
+                         "query, or fragment")
     if parts.path.endswith("/chat/completions"):
         return "openai"
     if parts.path.endswith("/v1/messages"):

@@ -35,19 +35,26 @@ slack:
   stage: 1                                 # 1, 2, or 3 (see rollout below)
   channel_id: "REPLACE_WITH_SLACK_CHANNEL_ID"
   mention_leads: ["REPLACE_WITH_SLACK_USER_ID"]
-drive:                                     # optional when calendar is set
+drive:                                     # optional when calendar or drive_search is set
   folder_id: "REPLACE_WITH_DRIVE_FOLDER_ID"
   account_hint: "REPLACE_WITH_WORKSPACE_EMAIL"
-calendar:                                  # optional when drive.folder_id is set
+calendar:                                  # optional when drive.folder_id or drive_search is set
   calendar_id: "primary"                   # or "REPLACE_WITH_CALENDAR_ID" for a group calendar
   title_patterns: ["REPLACE_WITH_MEETING_TITLE"]
   recurring_event_ids: []                  # optional exact recurringEventId allowlist
   lookback_days: 30                        # 1 to 365
   docs_api: false                          # true: read every Google Docs tab through the Docs API
+drive_search:                              # optional: Drive search through the local Orca CLI
+  provider: "orca"                         # currently only "orca"
+  query: "Platform standup"                # search words passed to `orca drive search`
+  name_prefix: "Platform standup -"        # optional case-insensitive file name prefix
+  mime_types: ["application/vnd.google-apps.document"]  # default: Google Docs only
+  account: "REPLACE_WITH_WORKSPACE_EMAIL"  # optional; passed as --account when several are connected
+  lookback_days: 30                        # 1 to 365
 ```
 
-`fetch-transcripts` needs at least one source: `drive.folder_id`, a `calendar` block, or
-both. `DASH_ROADMAP_DRIVE_FOLDER_ID`, `DASH_ROADMAP_SLACK_CHANNEL_ID`,
+`fetch-transcripts` needs at least one source: `drive.folder_id`, a `calendar` block, a
+`drive_search` block, or any combination. `DASH_ROADMAP_DRIVE_FOLDER_ID`, `DASH_ROADMAP_SLACK_CHANNEL_ID`,
 `DASH_ROADMAP_CALENDAR_ID`, and `DASH_ROADMAP_CALENDAR_TITLES` (comma-separated title
 patterns) override the file when set. The folder ID is the last path segment of the Drive
 folder's URL.
@@ -80,12 +87,35 @@ calendar and the attached documents (for example, an invitee of the meetings). F
 `orca bot google-setup set --services calendar,files`. To check access by hand without
 mutation rights, use `gog --readonly --enable-commands calendar,drive`.
 
+### Drive search through Orca (Phase 1)
+
+On the Orca host, the `orca` CLI already holds the Google sign-in (and refreshes it), so the
+`drive_search` source needs no `DASH_ROADMAP_GOOGLE_ACCESS_TOKEN`:
+
+1. Run `orca drive search <query> --limit 50 [--account <account>] --json` and read every
+   result page (`--page <nextPageToken>`).
+2. Keep files whose MIME type is in `mime_types`, whose name starts with `name_prefix`
+   (case-insensitive, when set), and whose `modifiedAt` falls in the last `lookback_days`.
+   Every file ID must be a single safe filename component.
+3. For each new file, or one whose modification time advanced, run
+   `orca drive read <file_id> [--account <account>] --json`, following `--offset
+   <nextOffset>` pages; a repeated or backward offset, or more than 10 MiB of UTF-8 text in
+   total, stops the read. Gemini notes come back as Markdown with the notes and
+   transcript tabs.
+
+The CLI runs `orca` (or the path in `ORCA_CLI_COMMAND`) with an exact argument list and no
+shell, discards its stderr, and reports any failure as `orca_drive_error` without file names,
+file IDs, or Orca's messages. The query must not start with `-`, because `orca` would read it
+as an option. A file that another source also finds is fetched once. With `--dry-run` the
+search still runs, but nothing is read or written.
+
 ### Source binding
 
 `drive-cursor.json` is bound to the transcript source it was built from: the Drive folder
 and a `source_fingerprint`, a SHA-256 of the folder ID, the calendar ID, the case-folded
-title patterns, and the recurring event IDs (`lookback_days` and `docs_api` are not part
-of it). After any of those change, `fetch-transcripts` refuses to run
+title patterns, the recurring event IDs, and, with a `drive_search` block, its provider,
+case-folded query, name prefix, and account plus its sorted MIME types (`lookback_days` and
+`docs_api` are not part of it). After any of those change, `fetch-transcripts` refuses to run
 (`drive_folder_mismatch` when the folder changed, `source_mismatch` otherwise) until a lead
 reruns it with `--reset-cursor`; transcripts from the previous source are then ignored by
 `drift` and the digest. Cursors written before calendar support count as bound to their
@@ -97,8 +127,9 @@ report built from another source (with a warning) until `drift` runs again.
 
 | Variable | Used by | Notes |
 | --- | --- | --- |
-| `DASH_ROADMAP_GOOGLE_ACCESS_TOKEN` | `fetch-transcripts` | OAuth access token for an account that can read the transcript sources: `drive.readonly`, plus `calendar.readonly` for the `calendar` source and `documents.readonly` for `docs_api: true`. Tokens are short-lived; refresh before each run. |
-| `DASH_ROADMAP_LLM_URL` | `drift` | HTTPS endpoint ending in `/chat/completions` (OpenAI-compatible) or `/v1/messages` (Anthropic). |
+| `DASH_ROADMAP_GOOGLE_ACCESS_TOKEN` | `fetch-transcripts` | OAuth access token for an account that can read the transcript sources: `drive.readonly`, plus `calendar.readonly` for the `calendar` source and `documents.readonly` for `docs_api: true`. Tokens are short-lived; refresh before each run. Not needed for `drive_search`. |
+| `ORCA_CLI_COMMAND` | `fetch-transcripts` | Optional path to the `orca` CLI for `drive_search` (default: `orca` on `PATH`). |
+| `DASH_ROADMAP_LLM_URL` | `drift` | HTTPS endpoint ending in `/chat/completions` (OpenAI-compatible) or `/v1/messages` (Anthropic). Plain HTTP is accepted only for a loopback host (`127.0.0.1`, `::1`, `localhost`), such as a local OpenAI-compatible proxy at `http://127.0.0.1:8318/v1/chat/completions`. |
 | `DASH_ROADMAP_LLM_API_KEY` | `drift` | Key for a dedicated, isolated LLM API account. |
 | `DASH_ROADMAP_LLM_MODEL` | `drift` | Model name sent with each request. |
 | `DASH_ROADMAP_SLACK_BOT_TOKEN` | `digest --post-slack` | Bot token with `chat:write`, used only by the CLI to post the digest to `slack.channel_id`. |
@@ -138,7 +169,31 @@ uv run dash-roadmap digest --team platform --include-drift --summary-only --bot-
 uv run dash-roadmap digest --team platform --include-drift --post-slack --bot-safe
 ```
 
-`--bot-safe` makes every command print a single JSON object with fixed codes and integer
+### Phase 1 with Orca (no Google token or Slack bot token in the CLI)
+
+On the Orca host, Google Drive and Slack go through Orca's own connectors instead:
+`drive_search` with `provider: orca` replaces the Google access token, a loopback or
+HTTPS tool-less LLM endpoint serves `drift`, and `orca slack post` delivers a digest file
+that the bot never reads:
+
+```sh
+uv run dash-roadmap sync --team platform --bot-safe
+uv run dash-roadmap fetch-transcripts --team platform --bot-safe
+uv run dash-roadmap drift --team platform --bot-safe
+uv run dash-roadmap digest --team platform --include-drift --format markdown --out-file latest-digest.md --bot-safe
+orca slack post slack:<team_id>:<channel_id> --text-file ~/.dash-roadmap/teams/platform/latest-digest.md --json
+```
+
+`digest --out-file <name>` writes the rendered digest (Markdown unless `--format slack` is
+given; `json` is refused) to `<name>` directly inside the team state directory, atomically,
+with mode `0600`, refusing symlinks. The name must be a plain `.md` or `.txt` filename, so
+it can never replace `local.yml` or another state file. Under `--bot-safe` it prints only
+`ok`, `team`, `status` (`ok` or `warning`), `chars`, `out_file`, and `warnings_count`. It
+cannot be combined with `--summary-only` or `--post-slack` (`invalid_arguments`). Use the
+real state directory in the `--text-file` path when `DASH_ROADMAP_STATE_DIR` is set, and
+the private channel of the current rollout stage in place of `<team_id>:<channel_id>`.
+
+`--bot-safe` makes every `dash-roadmap` command print a single JSON object with fixed codes and integer
 counts, keep stderr empty, and report failures only as
 `{"ok": false, "error_code": "<code>"}`. It refuses commands that would print untrusted
 text (plain `digest`, `bootstrap`, `sync --sync-project`). Argument errors become
@@ -164,9 +219,10 @@ Full digest text and drift details are for humans: read them in Slack, or run
 `digest --include-drift` (optionally `--format markdown`) and
 `drift --input-report <file> --dry-run` in your own terminal.
 `fetch-transcripts --dry-run` counts the files that would be downloaded without changing
-the cursor (it still lists Calendar events and reads Drive metadata). With a `calendar`
-source, `fetch-transcripts` also prints `calendar_events` (matched events) and
-`calendar_docs` (attached documents outside the Drive folder).
+the cursor (it still lists Calendar events, reads Drive metadata, and runs the Drive
+search). With a `calendar` source, `fetch-transcripts` also prints `calendar_events`
+(matched events) and `calendar_docs` (attached documents outside the Drive folder); with a
+`drive_search` source it prints `search_files` (matching files no other source found).
 
 ## 7. Security and isolation boundary
 
@@ -193,7 +249,9 @@ Be precise about what actually isolates the bot.
 1. Raw GitHub and Drive text never goes into a host-enabled LLM session. The
    deterministic CLI fetches, escapes, renders, and posts it; the bot sees only exit
    codes, fixed status codes, and integer counts (`--summary-only`, `--post-slack`,
-   and the count-only output of `fetch-transcripts` and `drift`).
+   `--out-file`, and the count-only output of `fetch-transcripts` and `drift`). A digest
+   written with `--out-file` goes to Slack through `orca slack post --text-file` without
+   the bot reading it.
 2. `dash-roadmap drift` sends untrusted text only to a data-only HTTP LLM API: no tool
    definitions, no shell, no filesystem, with the data wrapped in
    `<untrusted_github_state>` and `<untrusted_transcript>` blocks that carry a random

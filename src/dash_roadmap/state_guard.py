@@ -23,6 +23,17 @@ class UnsafeStatePathError(ValueError):
     """The state path violates the runtime isolation boundary."""
 
 
+MAX_FILE_ID = 255
+
+
+def validate_file_id(value):
+    """Return `value` if it is one safe filename component; the message never echoes the value."""
+    if (not isinstance(value, str) or len(value) > MAX_FILE_ID or not COMPONENT.fullmatch(value)
+            or value.lower() in {".", "..", ".git"}):
+        raise UnsafeStatePathError("Invalid state file name")
+    return value
+
+
 def component(value):
     if not COMPONENT.fullmatch(value) or value.lower() in {".", "..", ".git"}:
         raise UnsafeStatePathError(f"Unsafe state path component: {value!r}")
@@ -215,6 +226,9 @@ class StateGuard:
     def write_json(self, target, value):
         data = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
         self.write_bytes(target, data.encode("utf-8"))
+
+    def write_text(self, target, text):
+        self.write_bytes(target, text.encode("utf-8"))
 
     def write_bytes(self, target, data):
         with self.parent(self.relative(target), create=True) as (parent, name, ancestors):
