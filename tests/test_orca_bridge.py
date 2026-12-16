@@ -748,3 +748,58 @@ def test_prompt_transcripts_fit_a_50k_character_budget(state):
     selected = drift.prompt_transcripts(state, allowed)
     assert [identifier for identifier, *_ in selected] == ["standup-04", "standup-03"]
     assert sum(len(content) for *_, content in selected) <= 50_000
+
+
+def recording_opener(monkeypatch, reply):
+    seen = []
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size):
+            return json.dumps(reply).encode()
+
+    class Opener:
+        def open(self, request, timeout):
+            seen.append(timeout)
+            return Response()
+
+    monkeypatch.setattr(drift, "build_opener", lambda *handlers: Opener())
+    return seen
+
+
+LOCAL_LLM = {"DASH_ROADMAP_LLM_URL": "http://127.0.0.1:8318/v1/chat/completions",
+             "DASH_ROADMAP_LLM_API_KEY": "k", "DASH_ROADMAP_LLM_MODEL": "m"}
+REPLY = {"choices": [{"message": {"role": "assistant", "content": "{}"}}]}
+
+
+@pytest.mark.parametrize("process", [None, "300"])
+def test_from_env_binds_the_mapping_timeout_to_the_default_transport(monkeypatch, process):
+    if process is None:
+        monkeypatch.delenv("DASH_ROADMAP_LLM_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("DASH_ROADMAP_LLM_TIMEOUT", process)
+    seen = recording_opener(monkeypatch, REPLY)
+    assert DataOnlyLLM.from_env(LOCAL_LLM | {"DASH_ROADMAP_LLM_TIMEOUT": "45"}).complete("s", "u") == "{}"
+    assert DataOnlyLLM.from_env(dict(LOCAL_LLM)).complete("s", "u") == "{}"
+    assert seen == [45, 180]
+
+
+def test_from_env_keeps_a_custom_four_argument_transport(monkeypatch):
+    seen = recording_opener(monkeypatch, REPLY)
+    calls = []
+
+    def transport(url, headers, body, limit):
+        calls.append((url, limit))
+        return json.dumps(REPLY).encode()
+
+    llm = DataOnlyLLM.from_env(LOCAL_LLM | {"DASH_ROADMAP_LLM_TIMEOUT": "45"}, transport=transport)
+    assert llm.complete("s", "u") == "{}"
+    assert DataOnlyLLM(LOCAL_LLM["DASH_ROADMAP_LLM_URL"], "k", "m", transport).complete("s", "u") == "{}"
+    assert calls == [(LOCAL_LLM["DASH_ROADMAP_LLM_URL"], drift.MAX_RESPONSE_BYTES)] * 2 and seen == []

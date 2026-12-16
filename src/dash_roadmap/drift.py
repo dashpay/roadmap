@@ -5,6 +5,7 @@ candidate: every finding survives only if each citation matches the local roadma
 hashed local transcript exactly.
 """
 
+import functools
 import hashlib
 import json
 import os
@@ -377,9 +378,10 @@ def llm_timeout(environ=None):
     return int(raw)
 
 
-def http_post(url, headers, body, limit):
+def http_post(url, headers, body, limit, timeout=None):
+    """POST to the LLM; without an explicit `timeout`, the process environment decides it."""
     request = Request(url, data=body, headers=headers, method="POST")
-    timeout = llm_timeout()
+    timeout = llm_timeout() if timeout is None else timeout
     try:
         with build_opener(RejectRedirects()).open(request, timeout=timeout) as response:
             if response.status != 200:
@@ -410,7 +412,10 @@ class DataOnlyLLM:
         environ = os.environ if environ is None else environ
         if not environ.get(ENV_URL):
             raise DriftError(f"Set {ENV_URL}, {ENV_KEY}, and {ENV_MODEL}, or pass --input-report")
-        llm_timeout(environ)
+        timeout = llm_timeout(environ)
+        if transport is http_post:
+            # The same mapping that configured the client decides its timeout, not the process environment.
+            transport = functools.partial(http_post, timeout=timeout)
         return cls(environ[ENV_URL], environ.get(ENV_KEY), environ.get(ENV_MODEL), transport)
 
     def request(self, system, user):
