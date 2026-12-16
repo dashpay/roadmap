@@ -11,7 +11,9 @@ LIMIT = 3900
 PROJECT = re.compile(r"https://github\.com/orgs/[A-Za-z0-9][A-Za-z0-9-]*/projects/[1-9][0-9]*")
 DEFAULT_DASHBOARD = "https://pr-hygiene.services.dash.org/"
 NEUTRALIZE = str.maketrans({"*": "＊", "_": "＿", "~": "～", "\x60": "｀", "\u2028": " ", "\u2029": " "})
-MARKDOWN = re.compile(r"([\\[\]()#!|])")
+# Brackets and pipes are what could form a link, image, or table cell; `NEUTRALIZE` and the HTML
+# entities above already defuse emphasis, code, and angle-bracket markup, so other punctuation stays readable.
+MARKDOWN = re.compile(r"([\\[\]|])")
 DRIFT_LABELS = {"on_plan": "On plan", "slipping": "Slipping", "blocked": "Blocked", "off_plan": "Off plan",
                 "scope_shift": "Scope shift"}
 DRIFT_SUMMARY = 160

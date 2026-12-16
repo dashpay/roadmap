@@ -132,6 +132,7 @@ report built from another source (with a warning) until `drift` runs again.
 | `DASH_ROADMAP_LLM_URL` | `drift` | HTTPS endpoint ending in `/chat/completions` (OpenAI-compatible) or `/v1/messages` (Anthropic). Plain HTTP is accepted only for a loopback host (`127.0.0.1`, `::1`, `localhost`), such as a local OpenAI-compatible proxy at `http://127.0.0.1:8318/v1/chat/completions`. |
 | `DASH_ROADMAP_LLM_API_KEY` | `drift` | Key for a dedicated, isolated LLM API account. |
 | `DASH_ROADMAP_LLM_MODEL` | `drift` | Model name sent with each request. |
+| `DASH_ROADMAP_LLM_TIMEOUT` | `drift` | Optional seconds to wait for the LLM reply, an integer from 10 to 600 (default 180). `drift` sends at most the 5 newest transcripts (50,000 characters in total) per request. |
 | `DASH_ROADMAP_SLACK_BOT_TOKEN` | `digest --post-slack` | Bot token with `chat:write`, used only by the CLI to post the digest to `slack.channel_id`. |
 
 `gh auth` with `read:project` covers `sync`. The CLI never logs tokens or keys.

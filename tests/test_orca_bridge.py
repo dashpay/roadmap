@@ -9,12 +9,15 @@ import yaml
 from test_drive_transcripts import FOLDER, TOKEN, FakeDrive, drive_file
 from test_sync_digest import drift_fixture
 
-from dash_roadmap import cli
+from dash_roadmap import cli, drift, drive_transcripts
+from dash_roadmap.digest import plain, render
 from dash_roadmap.drift import (
     REPORT_FOLDER_KEY,
     DataOnlyLLM,
     DriftError,
     llm_shape,
+    llm_timeout,
+    load_verified_drift,
     run_drift,
 )
 from dash_roadmap.drive_transcripts import (
@@ -657,3 +660,91 @@ def test_loopback_http_llm_urls_are_accepted(url, shape):
 def test_non_loopback_http_and_unsafe_llm_urls_are_rejected(url):
     with pytest.raises(DriftError, match="HTTPS URL"):
         llm_shape(url)
+
+
+# Live Stage 1 tuning
+
+
+def test_markdown_escapes_only_link_and_table_syntax():
+    escaped = plain("5.2 Testing (Dec 15) · dashpay/platform#3549 done! [x](https://evil.example) a|b c\\d",
+                    markdown=True)
+    assert escaped == ("5.2 Testing (Dec 15) · dashpay/platform#3549 done! \\[x\\](https://evil.example) "
+                       "a\\|b c\\\\d")
+    assert plain("**bold** <!here> & `code`", markdown=True) == "＊＊bold＊＊ &lt;!here&gt; &amp; ｀code｀"
+
+
+def test_markdown_digest_has_no_stray_backslashes(platform, state, monkeypatch):
+    snapshot = search_only_drift(platform, state, monkeypatch)
+    text = render(snapshot, "markdown", drift=load_verified_drift(snapshot, state, None,
+                                                                    source_fingerprint(None, None, SEARCH)))
+    assert "[dashpay/platform#6807](https://github.com/dashpay/platform/pull/6807)" in text
+    assert "\\(" not in text and "\\#" not in text and "\\!" not in text
+    assert "evil.example\\|click" in text
+
+
+def test_llm_timeout_defaults_to_180_seconds_and_accepts_an_override():
+    assert llm_timeout({}) == 180 and llm_timeout({"DASH_ROADMAP_LLM_TIMEOUT": ""}) == 180
+    assert llm_timeout({"DASH_ROADMAP_LLM_TIMEOUT": "10"}) == 10
+    assert llm_timeout({"DASH_ROADMAP_LLM_TIMEOUT": "600"}) == 600
+    for raw in ("9", "601", "-30", "1e3", "30s", " 30", "abc", "00000"):
+        with pytest.raises(DriftError, match="DASH_ROADMAP_LLM_TIMEOUT must be an integer from 10 to 600"):
+            llm_timeout({"DASH_ROADMAP_LLM_TIMEOUT": raw})
+    environ = {"DASH_ROADMAP_LLM_URL": "http://127.0.0.1:8318/v1/chat/completions",
+               "DASH_ROADMAP_LLM_API_KEY": "k", "DASH_ROADMAP_LLM_MODEL": "m", "DASH_ROADMAP_LLM_TIMEOUT": "5"}
+    with pytest.raises(DriftError, match="DASH_ROADMAP_LLM_TIMEOUT"):
+        DataOnlyLLM.from_env(environ)
+
+
+@pytest.mark.parametrize("raw, expected", [(None, 180), ("45", 45)])
+def test_llm_request_uses_the_configured_timeout(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("DASH_ROADMAP_LLM_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("DASH_ROADMAP_LLM_TIMEOUT", raw)
+    seen = {}
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size):
+            return b"{}"
+
+    class Opener:
+        def open(self, request, timeout):
+            seen["timeout"] = timeout
+            return Response()
+
+    monkeypatch.setattr(drift, "build_opener", lambda *handlers: Opener())
+    assert drift.http_post("http://127.0.0.1:8318/v1/chat/completions", {}, b"{}", 100) == b"{}"
+    assert seen == {"timeout": expected}
+
+
+def seed_transcripts(state, sizes):
+    cursor = drive_transcripts.empty_cursor("platform", None, source_fingerprint(None, None, SEARCH))
+    for day, size in enumerate(sizes, start=1):
+        identifier, data = f"standup-{day:02d}", ("x" * size).encode()
+        state.write_bytes(f"transcripts/{identifier}.txt", data)
+        cursor["files"][identifier] = {
+            "name": identifier, "mime_type": GOOGLE_DOC, "modified_time": f"2026-12-{day:02d}T09:00:00.000Z",
+            "sha256": hashlib.sha256(data).hexdigest(), "saved_file": f"transcripts/{identifier}.txt",
+            "byte_size": len(data)}
+    return cursor["files"]
+
+
+def test_prompt_uses_only_the_five_newest_transcripts(state):
+    allowed = seed_transcripts(state, [100] * 8)
+    selected = drift.prompt_transcripts(state, allowed)
+    assert [identifier for identifier, *_ in selected] == [f"standup-{day:02d}" for day in (8, 7, 6, 5, 4)]
+
+
+def test_prompt_transcripts_fit_a_50k_character_budget(state):
+    allowed = seed_transcripts(state, [20_000, 20_000, 20_000, 20_000])
+    selected = drift.prompt_transcripts(state, allowed)
+    assert [identifier for identifier, *_ in selected] == ["standup-04", "standup-03"]
+    assert sum(len(content) for *_, content in selected) <= 50_000
