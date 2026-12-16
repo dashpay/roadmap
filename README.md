@@ -90,7 +90,7 @@ field. Add `--apply` to write changed summaries for epics with complete data.
 ## Transcripts, drift, and DashPM
 
 Layer B adds meeting transcripts and evidence-grounded drift findings. Private
-bindings (Slack channel, Drive folder, Calendar filters) live in
+bindings (Slack channel, Drive folder, Calendar filters, Drive search) live in
 `$DASH_ROADMAP_STATE_DIR/teams/<team>/local.yml` or the
 `DASH_ROADMAP_DRIVE_FOLDER_ID`, `DASH_ROADMAP_SLACK_CHANNEL_ID`,
 `DASH_ROADMAP_CALENDAR_ID`, and `DASH_ROADMAP_CALENDAR_TITLES` environment
@@ -105,24 +105,31 @@ uv run dash-roadmap drift --team platform --input-report candidate.json --dry-ru
 uv run dash-roadmap digest --team platform --include-drift
 uv run dash-roadmap digest --team platform --include-drift --summary-only
 uv run dash-roadmap digest --team platform --include-drift --post-slack
+uv run dash-roadmap digest --team platform --include-drift --out-file latest-digest.md
 ```
 
 `fetch-transcripts` reads Google Docs and text or subtitle files (`.txt`,
 `.md`, `.vtt`, `.srt`, up to 10 MiB each) from the Drive folder, Google Docs
 attached to matching Google Calendar events (Google Meet with Gemini notes), or
 both, using `DASH_ROADMAP_GOOGLE_ACCESS_TOKEN`, and tracks progress in
-`drive-cursor.json`.
+`drive-cursor.json`. A `drive_search` source with `provider: orca` finds
+transcripts through the local `orca drive search` and `orca drive read` CLI
+instead, which manages the Google sign-in itself, so no access token is needed.
 `drift` sends the snapshot and transcripts to a tool-less LLM API
-(`DASH_ROADMAP_LLM_URL`, `DASH_ROADMAP_LLM_API_KEY`, `DASH_ROADMAP_LLM_MODEL`),
+(`DASH_ROADMAP_LLM_URL`, `DASH_ROADMAP_LLM_API_KEY`, `DASH_ROADMAP_LLM_MODEL`;
+HTTPS, or plain HTTP only on a loopback host such as a local proxy),
 or verifies a candidate report with `--input-report`, and keeps only findings
 whose citations match the snapshot or a hashed transcript exactly. `digest
 --include-drift` re-verifies stored findings and warns when the report is
 stale or had rejected findings. `--summary-only` prints only a status code and
 integer counts, and `--post-slack` posts the Slack digest to
 `slack.channel_id` with `DASH_ROADMAP_SLACK_BOT_TOKEN` and prints only the
-delivery status, so an agent never reads untrusted text. `fetch-transcripts`
+delivery status, so an agent never reads untrusted text. `--out-file
+<name>.md` writes the rendered digest (Markdown by default) into the team state
+directory and prints only its size, so another tool can post the file.
+`fetch-transcripts`
 and `drift` print counts only; `fetch-transcripts --reset-cursor` starts over
-after the transcript source (Drive folder or calendar filters) changes. Agents pass `--bot-safe` so stdout holds
+after the transcript source (Drive folder, calendar filters, or Drive search) changes. Agents pass `--bot-safe` so stdout holds
 only fixed codes and integer counts and failures print
 `{"ok": false, "error_code": ...}` with empty stderr. `sync` exits `0` when
 complete, `3` when it wrote a snapshot with incomplete GitHub or PR Hygiene

@@ -5,6 +5,7 @@ candidate: every finding survives only if each citation matches the local roadma
 hashed local transcript exactly.
 """
 
+import functools
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ from http.client import HTTPException
 from typing import NamedTuple
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import Request, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
 from .drive_transcripts import (
     CURSOR,
@@ -51,13 +52,17 @@ MAX_QUOTE = 1000
 MAX_REASON = 300
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
-MAX_PROMPT_TRANSCRIPTS = 20
-MAX_PROMPT_TRANSCRIPT_CHARS = 200_000
-LLM_TIMEOUT = 60
+# The newest transcripts only (about a work week of daily standups), so one request stays fast.
+MAX_PROMPT_TRANSCRIPTS = 5
+MAX_PROMPT_TRANSCRIPT_CHARS = 50_000
+LLM_TIMEOUT = 180
+MIN_LLM_TIMEOUT, MAX_LLM_TIMEOUT = 10, 600
 ENV_URL = "DASH_ROADMAP_LLM_URL"
+ENV_TIMEOUT = "DASH_ROADMAP_LLM_TIMEOUT"
 ENV_KEY = "DASH_ROADMAP_LLM_API_KEY"
 ENV_MODEL = "DASH_ROADMAP_LLM_MODEL"
 ANTHROPIC_VERSION = "2023-06-01"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 class DriftError(ValueError):
@@ -349,9 +354,13 @@ def load_verified_drift(state, guard, folder, fingerprint=None):
 
 def llm_shape(url):
     parts = urlsplit(url) if isinstance(url, str) else None
-    if (parts is None or parts.scheme != "https" or not parts.hostname or parts.username or parts.password
-            or parts.query or parts.fragment):
-        raise DriftError(f"{ENV_URL} must be an HTTPS URL without credentials, query, or fragment")
+    hostname = parts.hostname if parts is not None else None
+    # Plain HTTP never leaves the host when it targets a loopback proxy; everything else needs TLS.
+    secure = parts is not None and (parts.scheme == "https"
+                                    or (parts.scheme == "http" and hostname in LOOPBACK_HOSTS))
+    if (not secure or not hostname or parts.username or parts.password or parts.query or parts.fragment):
+        raise DriftError(f"{ENV_URL} must be an HTTPS URL (or HTTP on a loopback host) without credentials, "
+                         "query, or fragment")
     if parts.path.endswith("/chat/completions"):
         return "openai"
     if parts.path.endswith("/v1/messages"):
@@ -359,10 +368,28 @@ def llm_shape(url):
     raise DriftError(f"{ENV_URL} must end with /chat/completions or /v1/messages")
 
 
-def http_post(url, headers, body, limit):
+def llm_timeout(environ=None):
+    """Seconds to wait for the LLM: `DASH_ROADMAP_LLM_TIMEOUT` (an integer from 10 to 600) or 180."""
+    raw = (os.environ if environ is None else environ).get(ENV_TIMEOUT)
+    if not raw:
+        return LLM_TIMEOUT
+    if not re.fullmatch(r"[0-9]{1,4}", raw) or not MIN_LLM_TIMEOUT <= int(raw) <= MAX_LLM_TIMEOUT:
+        raise DriftError(f"{ENV_TIMEOUT} must be an integer from {MIN_LLM_TIMEOUT} to {MAX_LLM_TIMEOUT}")
+    return int(raw)
+
+
+def http_post(url, headers, body, limit, timeout=None):
+    """POST to the LLM; without an explicit `timeout`, the process environment decides it."""
     request = Request(url, data=body, headers=headers, method="POST")
+    timeout = llm_timeout() if timeout is None else timeout
+    parts = urlsplit(url)
+    handlers = [RejectRedirects()]
+    if parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS:
+        # Plain HTTP is accepted only for a local proxy; an environment proxy would carry the key and prompt
+        # off the host in clear text, so connect directly. HTTPS keeps the usual proxy handling.
+        handlers.insert(0, ProxyHandler({}))
     try:
-        with build_opener(RejectRedirects()).open(request, timeout=LLM_TIMEOUT) as response:
+        with build_opener(*handlers).open(request, timeout=timeout) as response:
             if response.status != 200:
                 raise DriftError(f"Unexpected LLM HTTP status: {response.status}")
             data = response.read(limit + 1)
@@ -391,6 +418,10 @@ class DataOnlyLLM:
         environ = os.environ if environ is None else environ
         if not environ.get(ENV_URL):
             raise DriftError(f"Set {ENV_URL}, {ENV_KEY}, and {ENV_MODEL}, or pass --input-report")
+        timeout = llm_timeout(environ)
+        if transport is http_post:
+            # The same mapping that configured the client decides its timeout, not the process environment.
+            transport = functools.partial(http_post, timeout=timeout)
         return cls(environ[ENV_URL], environ.get(ENV_KEY), environ.get(ENV_MODEL), transport)
 
     def request(self, system, user):
