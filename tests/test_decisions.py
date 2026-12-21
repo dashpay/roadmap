@@ -51,6 +51,12 @@ def test_http_contract_and_scope(monkeypatch, platform):
         "cursor": ["a &x=#b"], "status": ["needsYou,grading"], "limit": ["100"],
     }
     assert calls[2].full_url == ORIGIN + "/api/v1/roadmap"
+    assert result["items"][0]["links"] == [
+        {"direction": "blocks", "target": {"kind": "epic", "repo": "dashpay/platform", "number": 17,
+                                            "release": True}},
+    ]
+    assert "Redacted thread metadata" not in str(result)
+    assert "Redacted work brief" not in str(result)
     epics = [{"key": "5.2/pq-dashpay", "issue_number": 17, "gate": platform.active_gates[0],
               "status": "In Progress", "release": "5.2", "linked_prs": []}]
     result = decisions.scope_decisions(result, platform, epics, {"dashpay/platform#100"})
@@ -74,6 +80,31 @@ def test_invalid_record_discards_earlier_pages(monkeypatch, change):
     good = fixture("http")["page"]["items"][1]
     bad = {"decision": good["decision"] | change}
     serve(monkeypatch, {"items": [good], "nextCursor": "cursor"}, {"items": [bad], "nextCursor": None})
+    result = decisions.read_decisions(SETTINGS, environ=TOKEN)
+    assert (result["available"], result["error"], result["items"]) == (False, "decisions_invalid_response", [])
+
+
+@pytest.mark.parametrize("target", [
+    {}, {"kind": None}, {"kind": False}, {"kind": ""}, {"kind": "   "},
+    {"kind": "pullRequest", "repo": "dashpay/platform", "number": True},
+    {"kind": "epic", "repo": "dashpay/platform", "number": 17, "release": "true"},
+])
+def test_malformed_blocking_targets_fail_closed(monkeypatch, target):
+    wire = fixture("http")["page"]["items"][1]
+    wire["links"] = [{"direction": "blocks", "target": target}]
+    serve(monkeypatch, {"items": [wire], "nextCursor": None})
+    assert decisions.read_decisions(SETTINGS, environ=TOKEN)["error"] == "decisions_invalid_response"
+
+
+@pytest.mark.parametrize("repo", ["dashpay/.", "dashpay/.."])
+@pytest.mark.parametrize("use_target", [False, True])
+def test_decisions_reject_dot_repository_names(monkeypatch, repo, use_target):
+    wire = fixture("http")["page"]["items"][1]
+    if use_target:
+        wire["links"] = [{"direction": "blocks", "target": {"kind": "pullRequest", "repo": repo, "number": 1}}]
+    else:
+        wire["decision"]["project"] = repo
+    serve(monkeypatch, {"items": [wire], "nextCursor": None}, fixture("http")["roadmap"])
     result = decisions.read_decisions(SETTINGS, environ=TOKEN)
     assert (result["available"], result["error"], result["items"]) == (False, "decisions_invalid_response", [])
 
@@ -118,7 +149,11 @@ def test_cli_requires_isolated_home_and_scrubs_environment(monkeypatch, tmp_path
     home.mkdir()
     isolated = tmp_path / "isolated"
     isolated.mkdir()
-    run = Mock(side_effect=[fixture("cli"), fixture("http")["roadmap"]])
+    run = Mock(side_effect=[
+        fixture("cli") | {"nextCursor": "--opaque-page"},
+        {"decisions": [], "nextCursor": None, "teamMissing": False},
+        fixture("http")["roadmap"],
+    ])
     monkeypatch.setattr(decisions, "run_cli", run)
     monkeypatch.setattr(decisions, "which", lambda *args, **kwargs: "/opt/isolated/bin/decide")
     settings = SETTINGS | {"provider": "isolated_cli"}
@@ -137,6 +172,8 @@ def test_cli_requires_isolated_home_and_scrubs_environment(monkeypatch, tmp_path
     assert decisions.read_decisions(settings, environ=env)["available"]
     assert [call.args[0][1:] for call in run.call_args_list] == [
         ["--home", str(isolated), "list", "--status", "needsYou,grading", "--limit", "100", "--json"],
+        ["--home", str(isolated), "list", "--status", "needsYou,grading", "--limit", "100",
+         "--cursor=--opaque-page", "--json"],
         ["--home", str(isolated), "epic", "list", "--json"],
     ]
     assert all(call.kwargs["env"] == {"PATH": "/bin", "HOME": str(home)} for call in run.call_args_list)
@@ -219,3 +256,36 @@ def test_effective_level_falls_back_to_computed_level_after_nullable_importance(
     serve(monkeypatch, wire["page"], wire["roadmap"])
     result = decisions.read_decisions(SETTINGS, environ=TOKEN)
     assert result["items"][1]["level"] == "medium"
+
+
+@pytest.mark.parametrize("level", ["", False, 0])
+def test_invalid_importance_level_does_not_fall_back_to_computed_level(monkeypatch, level):
+    view = fixture("http")["page"]["items"][1]
+    view["decision"]["importance"] = {"level": level, "overridden": None}
+    view["computedLevel"] = "medium"
+    serve(monkeypatch, {"items": [view], "nextCursor": None}, fixture("http")["roadmap"])
+    assert decisions.read_decisions(SETTINGS, environ=TOKEN)["error"] == "decisions_invalid_response"
+
+
+def test_scope_decisions_normalizes_mixed_case_preview_inputs(platform):
+    epic = {"key": "5.2/pq-dashpay", "issue_number": 17, "gate": platform.active_gates[0],
+            "status": "In Progress", "release": "5.2", "linked_prs": [{"key": "dashpay/platform#100"}]}
+    mixed_repo = "DashPay/Platform"
+    shared = {"project": None, "level": "high", "status": "needsYou", "links": []}
+    source = {"items": [
+        shared | {"id": "D-1", "project": mixed_repo},
+        shared | {"id": "D-2", "anchors": [[mixed_repo, 17]]},
+        shared | {"id": "D-3", "links": [{"direction": "blocks", "target": {
+            "kind": "pullRequest", "repo": mixed_repo, "number": 100,
+        }}]},
+        shared | {"id": "D-4", "links": [{"direction": "blocks", "target": {
+            "kind": "epic", "repo": mixed_repo, "number": 17, "release": True,
+        }}]},
+    ]}
+    scoped = decisions.scope_decisions(source, platform, [epic], {"dashpay/platform#100"})["items"]
+    assert [row["id"] for row in scoped] == ["D-4", "D-2", "D-3", "D-1"]
+    assert all(row["epic_keys"] == [epic["key"]] for row in scoped[:3])
+    assert scoped[2]["pr_keys"] == ["dashpay/platform#100"]
+    assert scoped[2]["links"][0]["target"]["repo"] == "dashpay/platform"
+    assert scoped[3]["project"] == "dashpay/platform"
+    assert source["items"][2]["links"][0]["target"]["repo"] == mixed_repo

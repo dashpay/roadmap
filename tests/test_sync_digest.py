@@ -746,6 +746,52 @@ def test_decision_anchor_loss_and_recovery_do_not_invent_changes(platform, state
     assert snapshot["delta"]["epic_changes"] == {}
 
 
+@pytest.mark.parametrize("outage", ["repo_prs", "epic_links"])
+def test_github_outage_and_recovery_do_not_invent_decision_changes(platform, state, monkeypatch, outage):
+    github, feed = GitHub(platform), make_feed(platform)
+    decision = {"id": "D-62", "level": "high", "status": "needsYou", "project": None, "links": []}
+    if outage == "repo_prs":
+        github.repo_reads[PRIMARY] = [live_pr(PRIMARY, 200, "Fixes #17")]
+        feed["prs"]["prs"] = [hygiene_pr(PRIMARY, 200)]
+        decision["links"] = [
+            {"direction": "blocks", "target": {"kind": "pullRequest", "repo": PRIMARY, "number": 200}},
+        ]
+    else:
+        decision["anchors"] = [(PRIMARY, 17)]
+
+    def take_snapshot(now):
+        choices = {"available": True, "anchors_available": True, "error": None, "items": [decision]}
+        read(platform, state, github, feed, now=now, decisions_reader=lambda _: choices)
+        return state.read_json("roadmap-state.json")
+
+    healthy = take_snapshot(NOW)
+    assert snapshot_epic(state)["open_decision_ids"] == ["D-62"]
+    assert healthy["decisions"]["open_count"] == 1
+
+    error = IncompleteReadError("GitHub read interrupted")
+    with monkeypatch.context() as patch:
+        if outage == "repo_prs":
+            patch.setitem(github.repo_reads, PRIMARY, error)
+        else:
+            patch.setattr(github, "issues", Mock(side_effect=error))
+        degraded = take_snapshot(NOW + timedelta(minutes=1))
+    assert not degraded["coverage"]["repos_complete" if outage == "repo_prs" else "epic_links"]
+    assert snapshot_epic(state)["open_decision_ids"] == []
+    assert degraded["decisions"]["open_count"] == (1 if outage == "repo_prs" else 0)
+    delta = degraded["delta"]
+    assert not delta["compared_fields"]["open_decision_ids"]
+    assert delta["compared_fields"]["decisions"] is (outage == "repo_prs")
+    assert delta["epic_changes"] == {}
+    assert delta["decisions_removed_from_scope"] == []
+
+    recovered = take_snapshot(NOW + timedelta(minutes=2))
+    assert snapshot_epic(state)["open_decision_ids"] == ["D-62"]
+    delta = recovered["delta"]
+    assert delta["compared_fields"]["open_decision_ids"] and delta["compared_fields"]["decisions"]
+    assert delta["epic_changes"] == {}
+    assert delta["decisions_added_to_scope"] == []
+
+
 def test_prior_day_baseline_ignores_future_and_corrupt_history_when_decisions_disabled(platform, state):
     from dataclasses import replace
 

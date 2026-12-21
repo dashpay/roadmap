@@ -473,7 +473,8 @@ def apply_delta(snapshot, baseline, kind, config):
     inputs = {
         "status": manual, "health": manual, "gate": manual, "derived_health": derived,
         "linked_prs": {"epic_links", "repos_complete"},
-        "open_decision_ids": {"epic_links"} | decisions, "decisions": decisions,
+        "open_decision_ids": {"epic_links", "repos_complete"} | decisions,
+        "decisions": {"epic_links"} | decisions,
     }
     compared = {field: baseline is not None and all(
         source["coverage"].get(key) is True for source in (snapshot, baseline) for key in domains

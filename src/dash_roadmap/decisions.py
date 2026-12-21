@@ -20,7 +20,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
-from .config import DECISIONS_ORIGIN, REPO
+from .config import DECISIONS_ORIGIN, ConfigError, repo_name
 from .pr_hygiene import RejectRedirects, isoformat, timestamp
 
 TRUSTED_DECISIONS_ORIGINS = frozenset({DECISIONS_ORIGIN})
@@ -250,7 +250,7 @@ class IsolatedDecideCliClient:
     def page(self, cursor, deadline):
         args = ["list", "--status", STATUSES, "--limit", "100"]
         if cursor is not None:
-            args.extend(["--cursor", cursor])
+            args.append(f"--cursor={cursor}")
         return self.invoke(args, deadline)
 
     def roadmap(self, deadline):
@@ -279,9 +279,10 @@ def optional_string(value):
 
 
 def repo(value):
-    if not isinstance(value, str) or not REPO.fullmatch(value):
-        raise InvalidResponse
-    return value.lower()
+    try:
+        return repo_name(value)
+    except ConfigError as exc:
+        raise InvalidResponse from exc
 
 
 def issue_identity(target):
@@ -297,8 +298,11 @@ def effective_level(view, decision):
     else:
         importance = mapping(decision.get("importance", {}))
         overridden = importance.get("overridden")
-        level = (mapping(overridden).get("level") if overridden is not None
-                 else importance.get("level") or view.get("computedLevel"))
+        level = importance.get("level")
+        if overridden is not None:
+            level = mapping(overridden).get("level")
+        elif level is None:
+            level = view.get("computedLevel")
     if level not in LEVELS:
         raise InvalidResponse
     return level
@@ -311,8 +315,10 @@ def blocking_links(view, decision):
             continue
         target = mapping(link.get("target"))
         kind = target.get("kind")
-        if kind not in ("pullRequest", "issue", "epic"):
+        if not isinstance(kind, str) or not kind.strip():
             raise InvalidResponse
+        if kind not in ("pullRequest", "issue", "epic"):
+            continue
         name, number = issue_identity(target)
         clean = {"kind": kind, "repo": name, "number": number}
         if "release" in target:
@@ -483,29 +489,31 @@ def scope_decisions(result, config, epics, active_release_pr_keys):
     blockers, others = [], []
     for original in result["items"]:
         item = original.copy()
-        anchors = item.pop("anchors", ())
-        epic_keys = {epic_by_issue[tuple(anchor)]["key"] for anchor in anchors if tuple(anchor) in epic_by_issue}
+        anchors = {(name.lower(), number) for name, number in item.pop("anchors", ())}
+        epic_keys = {epic_by_issue[anchor]["key"] for anchor in anchors if anchor in epic_by_issue}
+        if item["project"] is not None:
+            item["project"] = item["project"].lower()
         scoped = item["project"] in config.repos or bool(epic_keys)
         pr_keys, links = set(), []
         blocks_release = False
         for link in item.get("links", ()):
-            target = link["target"]
-            identity = target["repo"], target["number"]
             if link["direction"] != "blocks":
                 continue
+            target = link["target"]
+            name, number = target["repo"].lower(), target["number"]
             if target["kind"] == "epic":
-                epic = epic_by_issue.get(identity)
+                epic = epic_by_issue.get((name, number))
                 if epic is None:
                     continue
                 epic_keys.add(epic["key"])
                 blocks_release |= (target.get("release") is True and epic["release"] == config.active_release
                                    and status_category(config, epic) not in {"done", "ignored"})
             elif target["kind"] == "pullRequest":
-                key = f"{identity[0]}#{identity[1]}"
+                key = f"{name}#{number}"
                 pr_keys.add(key)
                 epic_keys.update(epics_by_pr[key])
-            scoped |= target["repo"] in config.repos
-            links.append(link)
+            scoped |= name in config.repos
+            links.append(link | {"target": target | {"repo": name}})
         if not scoped:
             continue
         blocks_active_gate = (blocks_release or bool(pr_keys & active_release_pr_keys)

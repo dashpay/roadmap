@@ -19,6 +19,20 @@
                 "number": 17,
                 "release": true
               }
+            },
+            {
+              "direction": "blocks",
+              "target": {
+                "kind": "thread",
+                "thread": "Redacted thread metadata"
+              }
+            },
+            {
+              "direction": "blocks",
+              "target": {
+                "kind": "work",
+                "brief": "Redacted work brief"
+              }
             }
           ],
           "frees": {
