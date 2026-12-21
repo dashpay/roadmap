@@ -61,8 +61,11 @@ def plain(value, *, target="slack", multiline=False):
         value = " ".join(value.split())
     if target == "slack":
         return html.escape(value, quote=False)
+    value = value.replace("<", "‹").replace(">", "›")
+    if target == "plain":
+        return value
     if target == "markdown":
-        return MARKDOWN.sub(r"\\\1", value.replace("<", "‹").replace(">", "›"))
+        return MARKDOWN.sub(r"\\\1", value)
     raise ValueError("Unknown digest text target")
 
 
@@ -480,14 +483,14 @@ def references(items):
     return tuple(part for item in items if item is not None for part in (" · ", item))
 
 
-def epic_row(epic, repo, origin):
+def epic_row(epic, repo, origin, project_number):
     issue = issue_link(repo, epic["issue_number"])
     parts = ("• ", Prose(epic["title"]), *references((issue,)), " · ",
              Prose(epic["status"] or "Status unset"), " · ", Prose(epic.get("derived_health") or "Unknown"))
     if epic.get("overdue"):
         parts += (f" · {count(epic['days_overdue'])}d overdue",)
     if epic.get("health_stale"):
-        parts += (" · Project #3 Health still On Track",)
+        parts += (f" · Project #{project_number} Health still On Track",)
     if epic.get("changed_since_baseline"):
         parts += (" · Changed",)
     return Row(parts + references(decision_link(origin, identifier) for identifier in epic.get("open_decision_ids", ())))
@@ -536,6 +539,7 @@ class DigestModel:
     def sections(self):
         state, config = self.snapshot, self.config
         repo = config.github["primary_repo"]
+        project_number = config.github["project_number"]
         origin = config.decisions.get("base_url", DECISIONS_ORIGIN)
         epics = {epic["key"]: epic for epic in state["epics"]}
         active, outside, done = [], [], []
@@ -545,9 +549,10 @@ class DigestModel:
                 continue
             changed = epic.get("changed_since_baseline")
             if epic["gate"] in state["active_gates"]:
-                (done if category == "done" and not changed else active).append(epic_row(epic, repo, origin))
+                (done if category == "done" and not changed else active).append(
+                    epic_row(epic, repo, origin, project_number))
             elif changed or (category != "done" and epic.get("derived_health") in {"At Risk", "Blocked"}):
-                outside.append(epic_row(epic, repo, origin))
+                outside.append(epic_row(epic, repo, origin, project_number))
         scoped = state.get("decisions", {})
         decisions = [item for item in scoped.get("items", []) if item.get("blocks_active_gate") is True
                      and DECISION_ID.fullmatch(item["id"])]
@@ -653,20 +658,23 @@ class EvidenceModel:
                     chunks = [tail]
             return PackedEvidence(tuple(chunks), retained, omitted)
 
-        def formatted(rows, hash_length=64):
+        def formatted(rows, hash_length=64, *, prefix_only=False):
             entries = []
             for category, row in rows:
                 item_cap = min(cap, limit - reserve - size(section_heading(category)) - 1)
                 text = row.bounded(target, item_cap, size, hash_length)
                 if text:
                     entries.append((category, text))
+                elif prefix_only:
+                    break
             return entries
 
         if direct:
             retained = []
-            for entry in formatted(candidates):
-                if layout([*retained, entry]) is not None:
-                    retained.append(entry)
+            for entry in formatted(candidates, prefix_only=True):
+                if layout([*retained, entry]) is None:
+                    break
+                retained.append(entry)
             return finish(layout(retained), retained)
 
         hash_length = 64
@@ -710,8 +718,11 @@ def select_rows(rows, target, count_limit, char_limit):
     selected = []
     used = 0
     for prefix, row in rows:
-        text = row.bounded(target, 2200, len, excerpt=False)
-        if text is None or len(selected) == count_limit or used + len(prefix + text) + 1 > char_limit:
+        remaining = min(2200, char_limit - used - len(prefix) - 1)
+        if len(selected) == count_limit or remaining <= 0:
+            break
+        text = row.bounded(target, remaining, len, excerpt=not selected or remaining == 2200)
+        if text is None:
             break
         selected.append(prefix + text)
         used += len(prefix + text) + 1
@@ -724,7 +735,8 @@ def overflow_label(packed, category, suffix=""):
     if retained:
         pieces.append(f"+{retained} more{suffix} in thread")
     if omitted:
-        pieces.append(f"+{omitted} in local state")
+        unit = (" action" if omitted == 1 else " actions") if category == "actions" else ""
+        pieces.append(f"+{omitted}{unit} in local state")
     return ", ".join(pieces)
 
 
@@ -735,7 +747,7 @@ def utc_clock(value):
         return None
 
 
-def gate_fields(model, target):
+def gate_fields(model):
     state = model.snapshot
     for gate in state["gates"]:
         if gate["name"] not in state["active_gates"]:
@@ -750,7 +762,7 @@ def gate_fields(model, target):
         elif any(epic["gate"] == gate["name"] and epic.get("derived_health") in {"Blocked", "At Risk"}
                  for epic in state["epics"]):
             value += " · 🟡 At Risk"
-        label = plain(gate["name"], target=target)
+        label = plain(gate["name"], target="plain")
         yield {"label": label, "value": value}
 
 
@@ -763,7 +775,7 @@ def baseline_text(delta):
     return "First snapshot (baseline set)"
 
 
-def board_text(state, pending):
+def board_text(state, pending, project_number):
     board = state.get("board_freshness", {})
     linked = board.get("linked_in_scope_prs")
     total = board.get("total_in_scope_prs")
@@ -771,7 +783,8 @@ def board_text(state, pending):
         linked_prs, unmapped = in_scope_prs(state)
         linked, total = len(linked_prs), len(linked_prs) + len(unmapped)
     stale = board.get("stale_health_epics_count")
-    stale_text = "stale Health unavailable" if stale is None else f"{stale} epics with stale Health on Project #3"
+    stale_text = ("stale Health unavailable" if stale is None
+                  else f"{stale} epics with stale Health on Project #{project_number}")
     percent = f" ({round(100 * linked / total)}%)" if total else ""
     overdue = board.get("overdue_epics_count")
     overdue_text = f" · {overdue} overdue" if overdue else ""
@@ -789,7 +802,8 @@ def build_card(model, target):
     decisions_text = select_rows([("", row) for row in blockers], target,
                                  config.decisions.get("max_items_in_digest", 5), 1190)
     # Drift keeps a full evidence entry whether or not its takeaway fits the card.
-    action_rows = actions + [takeaway for category, takeaway, _ in findings if category != "on_plan"] + secondary
+    drift_takeaways = [takeaway for category, takeaway, _ in findings if category != "on_plan"]
+    action_rows = actions + drift_takeaways + secondary
     action_text = select_rows([("", row) for row in action_rows], target, 6, 1320)
     selected_actions = {id(row) for row in action_rows[:len(action_text)]}
     decisions = state.get("decisions", {})
@@ -821,15 +835,17 @@ def build_card(model, target):
     if model.drift and model.drift[1]:
         subtitle_parts.append("⚠️ Drift evidence incomplete")
 
-    kpis = list(gate_fields(model, target))[:8] + [
+    kpis = list(gate_fields(model))[:8] + [
         {"label": "Open Blocking Decisions", "value": opened},
         {"label": "Baseline Delta", "value": baseline_text(state.get("delta", {}))},
     ]
+    action_unit = " action" if packed.retained_counts["actions"] == 1 else " actions"
+    suffixes = {"decisions": " active blocking", "actions": action_unit}
+    for category, lines in (("attention", attention_text), ("decisions", decisions_text), ("actions", action_text)):
+        if label := overflow_label(packed, category, suffixes.get(category, "")):
+            lines.append(label)
     if not attention_text:
         attention_text = ["No attention epics to display."]
-    for category, lines in (("attention", attention_text), ("decisions", decisions_text), ("actions", action_text)):
-        if label := overflow_label(packed, category, " active blocking" if category == "decisions" else ""):
-            lines.append(label)
     if decisions.get("available") is True:
         if not blockers:
             decisions_text.append(f"No active-release blocking decisions ({other} other scoped open).")
@@ -840,19 +856,21 @@ def build_card(model, target):
     else:
         decisions_text.append("Decisions register disabled.")
     if not action_text:
-        action_text.append("No actions to display.")
-    board = board_text(state, pending)
+        action_text.append("See drift evidence and local state for takeaways." if drift_takeaways else "No actions to display.")
+    project_number = config.github["project_number"]
+    board = board_text(state, pending, project_number)
     thread_bits = [f"{packed.retained_counts['drift']} drift findings with evidence" if packed.retained_counts["drift"] else "",
                    "PR breakdown" if packed.retained_counts["unmapped_owners"] else ""]
     if packed.retained_counts:
         board += " · Thread: " + (", ".join(filter(None, thread_bits)) or "additional details") + " ↓"
-    links = [project_link(config.github["org"], config.github["project_number"]),
+    links = [project_link(config.github["org"], project_number),
              hygiene_link(config.pr_hygiene["dashboard_url"])]
     origin = config.decisions.get("base_url", DECISIONS_ORIGIN)
     if decisions_enabled and origin in trusted_origins(os.environ):
         links.append(TrustedLink(origin, "Decisions Register"))
     warn = (degradation or decisions_warning(state) or (model.drift and model.drift[1])
-            or any(epic.get("overdue") or epic.get("derived_health") == "Blocked" for epic in state["epics"]))
+            or any(epic.get("overdue") or epic.get("derived_health") == "Blocked"
+                   for epic in state["epics"] if status_category(config, epic) != "ignored"))
     title = f"{'⚠️ ' if warn else ''}{config.display_name} · v{state['active_release']} Roadmap"
     blocks = [{"type": "fields", "fields": kpis}, {"type": "divider"}]
     for label, lines in (("Needs Attention", attention_text), ("Open Blocking Decisions", decisions_text),
@@ -860,7 +878,7 @@ def build_card(model, target):
         blocks.append({"type": "text", "text": "\n".join([bold(label, target), *lines])})
     blocks.extend([{"type": "divider"}, {"type": "text", "text": board, "muted": True},
                    {"type": "links", "links": [{"url": link.url, "label": link.label} for link in links]}])
-    return {"title": plain(title, target=target), "subtitle": plain(" · ".join(subtitle_parts), target=target),
+    return {"title": plain(title, target="plain"), "subtitle": plain(" · ".join(subtitle_parts), target=target),
             "blocks": blocks}, packed
 
 
@@ -887,11 +905,11 @@ def render_slack_blocks(model):
                 blocks.append({"type": "section", "text": mrkdwn(block["text"])})
             case "fields":
                 blocks.append({"type": "section", "fields": [
-                    mrkdwn(f"*{pair['label']}*\n{pair['value']}") for pair in block["fields"]]})
+                    mrkdwn(f"*{html.escape(pair['label'], quote=False)}*\n{pair['value']}") for pair in block["fields"]]})
             case "links":
                 links = " · ".join(TrustedLink(pair["url"], pair["label"]).render("slack") for pair in block["links"])
                 blocks.append({"type": "section", "text": mrkdwn(links)})
-    payload = {"text": card["title"] + "\n" + card["subtitle"], "blocks": blocks, "parse": "none",
+    payload = {"text": html.escape(card["title"], quote=False) + "\n" + card["subtitle"], "blocks": blocks, "parse": "none",
                "link_names": False, "unfurl_links": False, "unfurl_media": False}
     return payload, packed
 
@@ -944,7 +962,7 @@ def render_preview_html(card, evidence):
             case "divider":
                 sections.append("<hr>")
             case "fields":
-                fields = "".join(f"<div><dt>{preview_inline(pair['label'])}</dt>"
+                fields = "".join(f"<div><dt>{html.escape(pair['label'], quote=True)}</dt>"
                                  f"<dd>{preview_inline(pair['value'])}</dd></div>" for pair in block["fields"])
                 sections.append(f"<dl>{fields}</dl>")
             case "links":
@@ -960,7 +978,7 @@ def render_preview_html(card, evidence):
         f'<p>Orca card valid · {len(card["blocks"]) + 1 + ("subtitle" in card)}/50 compiled blocks · '
         f'{estimate:,}/39,000 fallback characters · {size(card_json):,}/262,144 JSON bytes · '
         f'{size(evidence):,}/11,500 evidence bytes</p>'
-        f'<article><h1>{preview_inline(card["title"])}</h1>'
+        f'<article><h1>{html.escape(card["title"], quote=True)}</h1>'
         f'<p class="subtitle">{preview_inline(card.get("subtitle", ""))}</p>{"".join(sections)}</article>'
         f'<aside><h2>Evidence thread</h2><p class="copy">{preview_inline(evidence) or "No evidence reply."}</p></aside>'
         f'<details><summary>Raw card JSON</summary><pre><code>{html.escape(card_json, quote=True)}</code></pre></details>'

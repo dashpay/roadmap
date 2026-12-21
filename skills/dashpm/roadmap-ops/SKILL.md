@@ -20,7 +20,7 @@ and stderr stays empty. Error codes: `unsafe_state_path`,
 `local_config_invalid`, `config_invalid`, `drive_folder_mismatch`,
 `source_mismatch`, `calendar_api_error`, `orca_drive_error`, `drive_too_large`, `drive_error`, `drift_stale_snapshot`, `drift_error`,
 `slack_error`, `slack_invalid_post_ref`, `slack_main_queued_unverifiable`,
-`slack_reply_failed`, `github_incomplete_read`, `state_file_missing`, `git_error`,
+`slack_reply_failed`, `github_incomplete_read`, `stale_sync_write`, `state_file_missing`, `git_error`,
 `io_error`, `invalid_data`, `bot_safe_unsupported`, `invalid_arguments`
 (exit `2`), `unexpected_error` (exit `1`).
 

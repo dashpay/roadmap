@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -26,6 +27,40 @@ def test_target_specific_entities_and_autolinks():
     assert digest.plain("A & B", target="slack") == "A &amp; B"
     safe = digest.plain("HT\u200bTPS://EXAMPLE.COM X_Y@" "OTHER.ORG <!channel>", target="markdown")
     assert safe == "HTTPS∶//EXAMPLE․COM X＿Y＠OTHER․ORG ‹!channel›"
+    assert digest.plain(" A &\tB (testing) [now] * <x>\0 ", target="plain") == "A & B (testing) [now] ＊ ‹x›"
+
+
+def test_card_plain_title_and_field_labels(platform, state):
+    from test_sync_digest import drift_fixture
+
+    snapshot = drift_fixture(platform, state)
+    snapshot["gates"][0]["name"] += " & Review"
+    snapshot["active_gates"][0] = snapshot["gates"][0]["name"]
+    config = replace(platform, display_name="Dash & Platform [Testing]")
+    model = digest.DigestModel(snapshot, config)
+    title = "Dash & Platform [Testing] · v5.2 Roadmap"
+    label = "5.2 Testing (Dec 15) & Review"
+
+    card, _ = digest.render_orca_card(model)
+    assert card["title"] == title
+    assert card["blocks"][0]["fields"][0]["label"] == label
+    payload, _ = digest.render_slack_blocks(model)
+    assert payload["blocks"][0]["text"] == {"type": "plain_text", "text": title}
+    assert payload["blocks"][2]["fields"][0]["text"].startswith("*5.2 Testing (Dec 15) &amp; Review*\n")
+    preview = digest.render_preview_html(card, "")
+    assert "<h1>Dash &amp; Platform [Testing] · v5.2 Roadmap</h1>" in preview
+    assert "<dt>5.2 Testing (Dec 15) &amp; Review</dt>" in preview
+    assert '5.2 Testing \\(' not in preview
+
+
+def test_preview_keeps_plain_field_markdown_literal():
+    card = {"title": "**Heading**", "blocks": [
+        {"type": "fields", "fields": [{"label": r"QA \[a\]", "value": "**Progress**"}]},
+    ]}
+    preview = digest.render_preview_html(card, "")
+    assert "<h1>**Heading**</h1>" in preview
+    assert r"<dt>QA \[a\]</dt>" in preview
+    assert "<dd><strong>Progress</strong></dd>" in preview
 
 
 @pytest.mark.parametrize("flag,name", [
@@ -39,15 +74,21 @@ def test_artifact_validation_before_reading_state(capsys, tmp_path, flag, name):
     assert capsys.readouterr().err
 
 
-def test_message_ref_binding():
+@pytest.mark.parametrize("kind", ["C", "D"])
+def test_message_ref_binding(kind):
     team = "T" + "A" * 8
-    channel = "C" + "A" * 8
+    channel = kind + "A" * 8
     prefix = f"slack:{team}:{channel}"
     assert slack.validate_slack_message_ref(prefix + ":1.2", team, channel)
     assert slack.validate_slack_message_ref(prefix + ":1.2:3.4", team, channel, expected_thread_ts="1.2")
     for ref in (prefix + ":123%20", prefix + ":١", prefix + ":1.2:bad",
                 prefix.replace(channel, "C" + "B" * 8) + ":1.2"):
         assert not slack.validate_slack_message_ref(ref, team, channel)
+    if kind == "D":
+        root = f"{prefix}:{channel}"
+        assert slack.validate_slack_message_ref(root + ":1.2", team, channel)
+        assert not slack.validate_slack_message_ref(root, team, channel)
+        assert not slack.validate_slack_message_ref(root + ":bad", team, channel)
 
 
 def test_preview_inspectors_are_inert():
@@ -93,6 +134,22 @@ def test_evidence_packs_individual_items_after_escaping_and_keeps_proofs():
     assert "3 drift" in packed.chunks[-1]
 
 
+def test_slack_evidence_stops_after_first_overflowing_decision():
+    decisions = [digest.Row((f"D-{index} ", "x" * 3000)) for index in range(1, 6)]
+    decisions += [digest.Row(("D-6 ", "x" * 1000)), digest.Row(("D-7 short",))]
+    evidence = digest.EvidenceModel({
+        "decisions": decisions,
+        "done_epics": [digest.Row(("Done detail",))],
+        "unmapped_owners": [digest.Row(("Owner detail",))],
+    })
+    packed = digest.render_evidence_slack(evidence)
+    assert len(packed.chunks) == 5
+    assert packed.retained_counts == {"decisions": 5}
+    assert packed.omitted_counts == {"decisions": 2, "done_epics": 1, "unmapped_owners": 1}
+    assert "D-5" in packed.chunks[-1]
+    assert "D-7 short" not in packed.chunks[-1]
+
+
 def test_markdown_cascade_caps_large_decision_list_and_counts_local_only():
     link = digest.TrustedLink("https://decisions.services.dash.org/#/d/D-1", "D-1")
     decisions = [digest.Row((f"• rank {i} ", link, " · ", digest.Prose("⚠" * 40))) for i in range(220)]
@@ -112,15 +169,20 @@ def test_markdown_cascade_caps_large_decision_list_and_counts_local_only():
     assert only.chunks[0].startswith("Full evidence exceeds thread budget; omitted: 1 attention")
 
 
-@pytest.mark.parametrize("failure", ["wrong_channel", "queued", "invalid_reply", "success"])
-def test_orca_post_validates_envelopes_and_cleans_outbox(state, failure):
+@pytest.mark.parametrize(("kind", "failure"), [
+    ("C", "wrong_channel"), ("C", "queued"), ("C", "invalid_reply"), ("C", "success"),
+    ("D", "success"), ("D", "invalid_reply"), ("D", "missing_dm_ts"),
+])
+def test_orca_post_validates_envelopes_and_cleans_outbox(state, kind, failure):
     import stat
     from concurrent.futures import ThreadPoolExecutor
 
-    team, channel = "T" + "A" * 8, "C" + "A" * 8
+    team, channel = "T" + "A" * 8, kind + "A" * 8
     target = f"slack:{team}:{channel}"
-    main_ref = f"{target}:1.2"
-    reply_ref = f"{main_ref}:3.4"
+    main_ref = f"{target}:{channel}:1.2" if kind == "D" else f"{target}:1.2"
+    if failure == "missing_dm_ts":
+        main_ref = f"{target}:{channel}"
+    reply_ref = f"{target}:1.2:3.4"
     wrong_channel = f"slack:{team}:G{'A' * 8}:1.2"
     wrong_thread = f"{target}:1.3:3.4"
 
@@ -146,15 +208,16 @@ def test_orca_post_validates_envelopes_and_cleans_outbox(state, failure):
         fake = Fake()
         result = slack.post_orca_slack(state, target, card, "Evidence", client=fake)
         assert "sentinel" not in str(result) and wrong_channel not in str(result) and wrong_thread not in str(result)
-        if failure == "wrong_channel":
+        if failure in {"wrong_channel", "missing_dm_ts"}:
             assert result["error_code"] == "slack_invalid_post_ref" and result["main_posted"] == "uncertain"
+            assert "main_ref" not in result
         elif failure == "queued":
             assert result["error_code"] == "slack_main_queued_unverifiable" and result["main_posted"] is True
         elif failure == "invalid_reply":
             assert result["error_code"] == "slack_reply_failed" and result["evidence_posted"] == "uncertain"
         else:
             assert result["ok"] and result["evidence_ref"] == reply_ref
-        assert len(fake.calls) == (1 if failure in {"wrong_channel", "queued"} else 2)
+        assert len(fake.calls) == (1 if failure in {"wrong_channel", "queued", "missing_dm_ts"} else 2)
         return [path for _, _, path in fake.calls]
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -188,6 +251,17 @@ def test_subprocess_envelopes_and_stderr_are_data_only(tmp_path, capsys):
     assert envelope["ok"] is False
     captured = capsys.readouterr()
     assert captured.out == captured.err == ""
+
+
+def test_signal_exit_after_orca_starts_is_uncertain(state, tmp_path):
+    command = tmp_path / "orca-stub"
+    command.write_text('#!/bin/sh\nkill -TERM "$$"\n')
+    command.chmod(0o700)
+    target = "slack:T" + "A" * 8 + ":C" + "A" * 8
+    card = {"title": "Roadmap", "blocks": [{"type": "divider"}]}
+    result = slack.post_orca_slack(state, target, card, "Evidence", client=slack.OrcaSlackClient(str(command)))
+    assert result["main_posted"] == "uncertain"
+    assert not result["evidence_attempted"]
 
 
 def test_bot_safe_binding_and_preview_refusal(capsys, state, platform, monkeypatch):
@@ -321,3 +395,75 @@ def test_card_counts_only_blockers_retained_in_the_thread(platform, state):
     assert "D-900" not in block and "D-900" not in packed.chunks[0]
     assert block.index("[D-1]") < block.index("[D-5]")
     assert packed.chunks[0].index("[D-6]") < packed.chunks[0].index("[D-7]")
+
+
+def test_card_excerpts_an_oversized_first_epic_and_decision(platform, state):
+    from test_sync_digest import drift_fixture
+
+    snapshot = drift_fixture(platform, state)
+    epic = next(epic for epic in snapshot["epics"] if epic["gate"] in snapshot["active_gates"])
+    epic.update(title="Review " + "&" * 500, status="In Progress", health_stale=True)
+    questions = [
+        {"id": identifier, "level": "high", "status": "needsYou", "blocks_release": False,
+         "blocks_active_gate": True, "question": question, "epic_keys": [], "pr_keys": []}
+        for identifier, question in [("D-1", "Review " + "x" * 1500), ("D-2", "Schedule testing")]
+    ]
+    snapshot["decisions"] = {"available": True, "items": questions}
+    config = replace(platform, github=platform.github | {"project_number": 42})
+    model = digest.DigestModel(snapshot, config)
+
+    payload, packed = digest.render_slack_blocks(model)
+    attention = next(block["text"]["text"] for block in payload["blocks"]
+                     if isinstance(block.get("text"), dict) and "*Needs Attention*" in block["text"]["text"])
+    assert "Review &amp;" in attention and "truncated; see local state" in attention
+    assert "No attention epics to display." not in attention
+    assert "Project #42 Health still On Track" in attention
+    assert any("stale Health on Project #42" in block.get("text", {}).get("text", "") for block in payload["blocks"])
+    decisions = next(block["text"]["text"] for block in payload["blocks"]
+                     if isinstance(block.get("text"), dict) and "*Open Blocking Decisions*" in block["text"]["text"])
+    assert "|D-1>" in decisions and "truncated; see local state" in decisions
+    assert "|D-2>" not in decisions and "D-2" in "\n".join(packed.chunks)
+
+
+def test_card_distinguishes_overflow_from_empty_sections(platform, state, monkeypatch):
+    from test_sync_digest import drift_fixture
+
+    snapshot = drift_fixture(platform, state)
+    model = digest.DigestModel(snapshot, platform)
+    verbose_epic = digest.Row(("E" * 2500,))
+    verbose_takeaway = digest.Row(("T" * 1500,))
+    proof = digest.Row(("Drift evidence",))
+
+    monkeypatch.setattr(model, "sections", lambda: (
+        [verbose_epic], [], [], [], [], [], [("slipping", verbose_takeaway, proof)], [],
+    ))
+    card, _ = digest.render_orca_card(model)
+    attention, _, action = [block["text"] for block in card["blocks"] if block["type"] == "text"][:3]
+    assert "+1 more in thread" in attention
+    assert "No attention epics to display." not in attention
+    assert "No actions to display." not in action
+    assert "drift" in action.lower()
+
+
+def test_card_names_secondary_actions_when_drift_also_overflows(platform, state, monkeypatch):
+    from test_sync_digest import drift_fixture
+
+    model = digest.DigestModel(drift_fixture(platform, state), platform)
+    findings = [("slipping", digest.Row((f"Takeaway {i}",)), digest.Row((f"Evidence {i}",))) for i in range(7)]
+    monkeypatch.setattr(model, "sections", lambda: (
+        [], [], [], [], [], [digest.Row(("Secondary action",))], findings, [],
+    ))
+    card, _ = digest.render_orca_card(model)
+    action = next(block["text"] for block in card["blocks"] if block.get("text", "").startswith("**What to Tackle Next**"))
+    assert "+1 more action in thread" in action
+    assert "Takeaway 6" not in action
+
+
+def test_ignored_epics_do_not_warn_in_card_title(platform, state):
+    from test_sync_digest import drift_fixture
+
+    snapshot = drift_fixture(platform, state)
+    epic = snapshot["epics"][0]
+    epic.update(status=platform.status_mapping["ignored"][0], derived_health="Blocked", overdue=True)
+    card, _ = digest.render_orca_card(digest.DigestModel(snapshot, platform))
+    assert not card["title"].startswith("⚠️")

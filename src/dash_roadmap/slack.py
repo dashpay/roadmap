@@ -136,7 +136,10 @@ def validate_slack_message_ref(ref, expected_team, expected_channel, *, expected
     if len(parts) not in {4, 5} or parts[:3] != ["slack", expected_team, expected_channel]:
         return False
     thread = parts[3]
-    if not (ORCA_REF_TS.fullmatch(thread) or (expected_channel.startswith("D") and thread == expected_channel)):
+    dm_root = expected_channel.startswith("D") and thread == expected_channel
+    if dm_root and len(parts) != 5:
+        return False
+    if not dm_root and ORCA_REF_TS.fullmatch(thread) is None:
         return False
     return ((len(parts) == 4 or ORCA_REF_TS.fullmatch(parts[4]) is not None)
             and (expected_thread_ts is None or expected_thread_ts == thread))
@@ -176,7 +179,10 @@ class OrcaSlackClient:
                                 output.extend(data)
                                 if len(output) > ORCA_STDOUT_LIMIT:
                                     raise OrcaResponseUncertain from None
-                if process.wait(timeout=max(0, deadline - monotonic())):
+                returncode = process.wait(timeout=max(0, deadline - monotonic()))
+                if returncode < 0:
+                    raise OrcaResponseUncertain
+                if returncode:
                     return {}
                 envelope = json.loads(output)
             except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
@@ -247,8 +253,10 @@ def post_orca_slack(state, target, card, evidence, *, client=None):
             return failure
         result = orca_result(reply)
         reply_ref = orca_ref(result)
+        main_parts = ref.split(":")
+        thread_ts = main_parts[4] if main_parts[3] == channel else main_parts[3]
         if result.get("queued") is True or not validate_slack_message_ref(
-                reply_ref, team, channel, expected_thread_ts=ref.split(":")[3]):
+                reply_ref, team, channel, expected_thread_ts=thread_ts):
             return failure | {"evidence_posted": "uncertain"}
         return known | {"ok": True, "evidence_attempted": True, "evidence_posted": True,
                         "evidence_queued": False, "evidence_ref": reply_ref}
