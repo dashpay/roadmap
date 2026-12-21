@@ -45,6 +45,14 @@ def test_invalid_team_rejected_before_path_access(team, tmp_path):
     ("config", lambda data: data["github"]["repos"][0].update(name="dashpay/..")),
     ("config", lambda data: data["github"]["repos"].append(data["github"]["repos"][0])),
     ("config", lambda data: data["pr_hygiene"].update(max_snapshot_age_hours=-1)),
+    ("config", lambda data: data["pr_hygiene"].update(max_missing_prs_pct=float("nan"))),
+    ("config", lambda data: data["pr_hygiene"].update(max_missing_prs_pct=101)),
+    ("config", lambda data: data["pr_hygiene"].update(max_missing_prs_abs=True)),
+    ("config", lambda data: data["decisions"].update(provider="personal")),
+    ("config", lambda data: data["decisions"].update(enabled=1)),
+    ("config", lambda data: data["decisions"].update(max_items_in_digest=21)),
+    ("config", lambda data: data["decisions"].update(base_url="http://invalid.example")),
+    ("releases", lambda data: data["releases"][0].update(branches="v5.2-dev")),
     ("config", lambda data: data["pr_hygiene"].update(base_url="http://invalid.example")),
     ("config", lambda data: data["pr_hygiene"].update(dashboard_url="https://invalid.example")),
     ("config", lambda data: data["status_mapping"].update(todo=["Done"])),
@@ -243,3 +251,18 @@ def test_refuses_moved_parent_during_atomic_write(state, tmp_path, monkeypatch):
     assert not list(replacement.iterdir())
     assert json.loads((moved / "item.json").read_text()) == {"old": True}
     assert sorted(file.name for file in moved.iterdir()) == ["item.json"]
+
+
+def test_prune_history_preserves_backups_and_non_regular_entries(state, tmp_path):
+    target = tmp_path / "sentinel"
+    target.write_text("keep")
+    state.write_json("backups/2025-01-01.json", {"keep": True})
+    for day in (1, 2, 3):
+        state.write_json(f"history/2025-01-0{day}.json", {})
+    history = state.team_root / "history"
+    (history / "2025-01-04.json").symlink_to(target)
+    (history / "2025-01-05.json").hardlink_to(target)
+    (history / "README").write_text("keep")
+    state.prune_history(keep=1)
+    assert state.list_dir("history") == ["2025-01-03.json", "2025-01-04.json", "2025-01-05.json", "README"]
+    assert target.read_text() == "keep" and state.read_json("backups/2025-01-01.json") == {"keep": True}

@@ -519,7 +519,7 @@ def test_cli_fetch_prints_counts_only(state, capsys, monkeypatch):
     code, data = bot_safe(capsys, argv)
     assert code == 0 and seen == [ACCOUNT, ACCOUNT]
     assert data == {"ok": True, "team": "platform", "status": "ok", "dry_run": False, "listed": 2,
-                    "already_processed": 0, "fetched": 2, "would_fetch": 0, "skipped": 0, "search_files": 2,
+                    "already_processed": 0, "fetched": 2, "would_fetch": 0, "skipped": 0, "skipped_stubs": 0, "search_files": 2,
                     "last_modified_time": None}
 
 
@@ -883,3 +883,37 @@ def test_only_loopback_http_disables_proxies(monkeypatch):
     proxies = [handler for handler in direct if isinstance(handler, urllib.request.ProxyHandler)]
     assert len(proxies) == 1 and proxies[0].proxies == {}
     assert [type(handler).__name__ for handler in tls] == ["RejectRedirects"]
+
+
+STUB = "A summary wasn't produced for this meeting.\nDetails weren't produced for this meeting.\n"
+
+
+def test_search_skipped_only_run_persists_stub_and_retries_advanced_revision(state):
+    item = orca_file("doc-a")
+    fake = FakeOrca([item], {"doc-a": STUB})
+    assert run(state, fake)["skipped"][0]["reason"] == "empty_gemini_stub"
+    assert state.read_json(CURSOR)["ignored_stubs"]["doc-a"]["reason"] == "empty_gemini_stub"
+    fake.calls.clear()
+    assert run(state, fake)["already_processed"] == 1
+    assert fake.reads() == []
+    fake.files[0] = item | {"modifiedAt": item["modifiedAt"] + 1000}
+    fake.texts["doc-a"] = "Alice: genuine."
+    assert len(run(state, fake)["fetched"]) == 1
+    assert state.read_json(CURSOR)["ignored_stubs"] == {}
+
+
+def test_prompt_skips_newest_stub_and_invalid_utf8_before_filling_window(state, tmp_path):
+    from dash_roadmap.state_guard import UnsafeStatePathError
+
+    allowed = seed_transcripts(state, [100] * 7)
+    for identifier, data in [("standup-07", STUB.encode()), ("standup-06", b"\xff")]:
+        state.write_bytes(f"transcripts/{identifier}.txt", data)
+        allowed[identifier]["sha256"] = hashlib.sha256(data).hexdigest()
+    selected = drift.prompt_transcripts(state, allowed)
+    assert [identifier for identifier, *_ in selected] == [f"standup-{n:02}" for n in range(5, 0, -1)]
+
+    target = state.team_root / "transcripts" / "standup-07.txt"
+    target.unlink()
+    target.symlink_to(tmp_path / "unsafe")
+    with pytest.raises(UnsafeStatePathError):
+        drift.prompt_transcripts(state, allowed)

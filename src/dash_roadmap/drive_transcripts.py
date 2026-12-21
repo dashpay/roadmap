@@ -600,6 +600,23 @@ class OrcaDriveClient:
         raise OrcaDriveError(f"Orca drive read exceeded {MAX_ORCA_READ_PAGES} pages")
 
 
+STUB_REASON = "empty_gemini_stub"
+STUB_SUMMARY = "a summary wasn't produced for this meeting"
+STUB_DETAILS = "details weren't produced for this meeting"
+TRANSCRIPT_HEADING = re.compile(r"^(?:#{1,6}[ \t]+)?\*{0,2}transcript\*{0,2}[ \t]*$", re.IGNORECASE)
+STUB_HEADING = re.compile(
+    r"(?:summary|next steps|details|no suggested next steps\.?|notes by gemini|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{1,2},? \d{4}(?:.*)?)",
+    re.IGNORECASE,
+)
+STUB_FOOTER = re.compile(
+    r"(?:please review gemini.s notes|you should review gemini.s notes|"
+    r"get tips(?: and learn)?|please provide feedback|give feedback|"
+    r"learn (?:more|how)|take a short survey|troubleshoot|"
+    r"give us feedback|help us improve|was this summary helpful)", re.IGNORECASE,
+)
+
+
 def supported(item):
     if item["mime_type"] == GOOGLE_DOC:
         return True
@@ -616,11 +633,36 @@ def normalize(data):
     return text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
 
 
+
+def is_empty_gemini_stub(text):
+    """Detect an empty Meet notes export while preserving substantive transcript sections."""
+    text = text.replace("\u2018", "'").replace("\u2019", "'")
+    lowered = text.casefold()
+    if STUB_SUMMARY not in lowered or STUB_DETAILS not in lowered:
+        return False
+    lines = [line for line in text.splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        if TRANSCRIPT_HEADING.fullmatch(line) and any(
+            tail.strip() for tail in lines[index + 1:] if not STUB_FOOTER.match(tail.strip(" *_["))
+        ):
+            return False
+    remaining = []
+    for index, line in enumerate(lines):
+        text_line = re.sub(r"^#{1,6}[ \t]+", "", line.strip()).strip("*_ ").casefold()
+        if (not text_line or STUB_HEADING.fullmatch(text_line) or STUB_FOOTER.match(text_line.lstrip("["))
+                or text_line.startswith(("invited ", "attachments ", STUB_SUMMARY, STUB_DETAILS))
+                or TRANSCRIPT_HEADING.fullmatch(line)
+                or (index == 0 and line.startswith("# "))):
+            continue
+        remaining.append(text_line)
+    return len("\n".join(remaining)) < 200
+
+
 def empty_cursor(team, folder, fingerprint=None):
     """A fresh cursor; without `fingerprint` it is bound to a Drive-folder-only configuration."""
     return {"schema_version": 1, "team": team, FOLDER_KEY: folder,
             SOURCE_KEY: fingerprint or source_fingerprint(folder, None), "last_modified_time": None,
-            "seen_ids_at_last_modified": [], "files": {}}
+            "seen_ids_at_last_modified": [], "files": {}, "ignored_stubs": {}}
 
 
 FOLDER_MISMATCH = (f"{CURSOR} belongs to a different Google Drive folder than the configured one; "
@@ -643,8 +685,8 @@ def validate_cursor(cursor, team):
     if (not isinstance(cursor, dict) or type(cursor.get("schema_version")) is not int
             or cursor["schema_version"] != 1 or cursor.get("team") != team):
         raise DriveError(f"{CURSOR}: expected schema version 1 for team {team}")
-    keys = set(empty_cursor(team, None))
-    if set(cursor) not in (keys, keys - {SOURCE_KEY}):
+    keys = set(empty_cursor(team, None)) - {SOURCE_KEY, "ignored_stubs"}
+    if not keys <= cursor.keys() <= keys | {SOURCE_KEY, "ignored_stubs"}:
         raise DriveError(f"{CURSOR}: unexpected keys (run fetch-transcripts --reset-cursor to rebuild it)")
     folder = cursor[FOLDER_KEY]
     legacy = SOURCE_KEY not in cursor
@@ -671,6 +713,15 @@ def validate_cursor(cursor, team):
                 or entry.get("saved_file") != f"{TRANSCRIPTS}/{key}.txt"):
             raise DriveError(f"{CURSOR}: invalid file entry")
         drive_time(entry.get("modified_time"))
+    stubs = cursor.setdefault("ignored_stubs", {})
+    if not isinstance(stubs, dict) or stubs.keys() & cursor["files"].keys():
+        raise DriveError(f"{CURSOR}: invalid ignored stubs map")
+    for key, entry in stubs.items():
+        file_id(key)
+        if (not isinstance(entry, dict) or entry.keys() != {"modified_time", "reason"}
+                or entry["reason"] != STUB_REASON):
+            raise DriveError(f"{CURSOR}: invalid ignored stub entry")
+        drive_time(entry["modified_time"])
     return cursor
 
 
@@ -732,20 +783,17 @@ def calendar_items(local, client, calendar_client, listing, cursor, now, report)
             report["skipped"].append(summary(item, reason="not a Google Doc"))
             continue
         items.append(item)
-        known = cursor["files"].get(item["id"])
-        if known is None or drive_time(item["modified_time"]) > drive_time(known["modified_time"]):
+        if needs_fetch(item, cursor):
             pending.append(item)
     return items, pending
 
 
-def tracked_pending(items, cursor):
-    """Files tracked per ID that are new or whose `modifiedTime` advanced since they were fetched."""
-    pending = []
-    for item in items:
-        known = cursor["files"].get(item["id"])
-        if known is None or drive_time(item["modified_time"]) > drive_time(known["modified_time"]):
-            pending.append(item)
-    return pending
+def needs_fetch(item, cursor):
+    """A cached transcript or stub is current until Drive reports a newer revision."""
+    stamp = drive_time(item["modified_time"])
+    identifier = item["id"]
+    return all(identifier not in entries or stamp > drive_time(entries[identifier]["modified_time"])
+               for entries in (cursor["files"], cursor["ignored_stubs"]))
 
 
 def search_items(local, search_client, found, cursor, now, report):
@@ -756,7 +804,7 @@ def search_items(local, search_client, found, cursor, now, report):
         raise OrcaDriveError("An Orca drive client is required for the drive_search source")
     items = [item for item in search_client.search(local.drive_search, now) if item["id"] not in found]
     report["search_files"] = len(items)
-    return items, tracked_pending(items, cursor)
+    return items, [item for item in items if needs_fetch(item, cursor)]
 
 
 def mirror(state, local, client, *, calendar_client, search_client, dry_run, reset_cursor, now):
@@ -813,14 +861,31 @@ def mirror(state, local, client, *, calendar_client, search_client, dry_run, res
             except UnicodeError:
                 report["skipped"].append(summary(item, reason="not UTF-8 text"))
             else:
-                saved = f"{TRANSCRIPTS}/{item['id']}.txt"
+                identifier = item["id"]
+                saved = f"{TRANSCRIPTS}/{identifier}.txt"
+                is_stub = is_empty_gemini_stub(text.decode("utf-8"))
                 try:
-                    state.write_bytes(saved, text)
+                    if is_stub:
+                        if identifier in cursor["files"]:
+                            try:
+                                state.unlink(saved)
+                            except FileNotFoundError:
+                                pass
+                    else:
+                        state.write_bytes(saved, text)
                 except UnsafeStatePathError:
                     # The underlying message names the file, which carries the Drive file ID.
                     raise UnsafeStatePathError("Refusing to write transcript to unsafe state path") from None
                 except OSError:
                     raise OSError("Failed to write transcript file") from None
+                if is_stub:
+                    cursor["files"].pop(identifier, None)
+                    cursor["ignored_stubs"][identifier] = {
+                        "modified_time": item["modified_time"], "reason": STUB_REASON,
+                    }
+                    report["skipped"].append(summary(item, reason=STUB_REASON))
+                    return True
+                cursor["ignored_stubs"].pop(identifier, None)
                 entry = {"name": item["name"], "mime_type": item["mime_type"],
                          "modified_time": item["modified_time"],
                          "sha256": hashlib.sha256(text).hexdigest(), "saved_file": saved,

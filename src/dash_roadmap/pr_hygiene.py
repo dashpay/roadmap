@@ -74,6 +74,27 @@ class HygieneSnapshot:
         return (row, None) if row is not None else (None, "missing_from_pr_hygiene")
 
 
+def hygiene_degradation_reasons(state):
+    """Identify incomplete shared inputs that prevent trustworthy hygiene derivation."""
+    hygiene = state["pr_hygiene"]
+    reasons = []
+    if not hygiene.get("available"):
+        reasons.append("PR Hygiene snapshot unavailable")
+    if hygiene.get("mixed_snapshots"):
+        reasons.append("mixed snapshot timestamps")
+    stale, expired = len(hygiene.get("stale_repos", ())), len(hygiene.get("expired_repos", ()))
+    if stale or expired:
+        reasons.append(f"{stale} stale and {expired} expired repositories")
+    missing = hygiene.get("missing_prs_count", 0)
+    legacy_missing = type(missing) is int and missing > 0
+    if hygiene.get("missing_prs_exceeded", legacy_missing) is True:
+        reasons.append(f"{missing} GitHub PRs missing from PR Hygiene")
+    errors = len(state.get("github_read_errors", {}))
+    if errors:
+        reasons.append(f"{errors} incomplete GitHub reads")
+    return reasons
+
+
 def rows(data, key):
     values = data.get(key)
     if not isinstance(values, list) or not all(isinstance(row, dict) for row in values):

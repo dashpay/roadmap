@@ -4,6 +4,7 @@ active_release: "5.2"
 active_gates: ["5.2 Testing (Dec 15)", "5.2 Release"]
 releases:
   - id: "5.2"
+    branches: [v5.2-dev]
     milestone: v5.2.0
     protocol: 16
     theme: PQAI and real-time
@@ -15,6 +16,7 @@ releases:
       - {name: "Core 25.1 (Feb)", target_date: "2027-02-28", blocking: false}
       - {name: Design / Unscheduled, target_date: null, blocking: false}
   - id: "5.3"
+    branches: [v5.3-dev]
     milestone: v5.3.0
     protocol: 17
     theme: Markets and randomness
@@ -22,6 +24,7 @@ releases:
     gates:
       - {name: "5.3 (PV17)", target_date: null, blocking: true}
   - id: "6.0"
+    branches: [v6.0-dev]
     milestone: v6.0.0
     theme: Smart contracts (DashVM)
     target_date: "2027-06-30"

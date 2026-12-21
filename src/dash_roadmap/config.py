@@ -3,7 +3,7 @@
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -16,6 +16,7 @@ REPO = re.compile(REPO_PATTERN, re.ASCII)
 PR_KEY = re.compile(rf"({REPO_PATTERN})#([1-9][0-9]{{0,18}})", re.ASCII)
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", re.ASCII)
 SLUG = re.compile(r"[a-z0-9][a-z0-9._-]*", re.ASCII)
+DECISIONS_ORIGIN = "https://decisions.services.dash.org"
 HEALTH = ("On Track", "At Risk", "Blocked")
 STATUSES = ("done", "in_review", "in_progress", "todo", "ignored")
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
@@ -50,6 +51,7 @@ class TeamConfig:
     gates: dict
     epics: dict
     pr_overrides: dict
+    decisions: dict = field(default_factory=dict)
 
     @property
     def repos(self):
@@ -151,7 +153,7 @@ def read_yaml(file, team):
 
 
 def validate_settings(config):
-    object_keys(config, "schema_version team display_name github pr_hygiene project_fields status_mapping")
+    object_keys(config, "schema_version team display_name github pr_hygiene project_fields status_mapping", ("decisions",))
     string(config["display_name"])
     github = object_keys(config["github"],
                          "org project_number primary_repo epic_label trusted_author_associations repos")
@@ -173,13 +175,22 @@ def validate_settings(config):
     require(primary in repos, "Primary repository is not configured")
     github.update(primary_repo=primary, repos=repos)
 
-    hygiene = object_keys(config["pr_hygiene"], "base_url dashboard_url", ("max_snapshot_age_hours",))
+    hygiene = object_keys(config["pr_hygiene"], "base_url dashboard_url", ("max_snapshot_age_hours", "max_missing_prs_abs", "max_missing_prs_pct"))
     base, dashboard = (https_url(hygiene[key]) for key in ("base_url", "dashboard_url"))
     require(base.path in {"", "/"} and base.hostname == dashboard.hostname,
             "PR Hygiene requires an HTTPS origin and dashboard on the same host")
     age = hygiene.setdefault("max_snapshot_age_hours", 3)
     require(type(age) in (int, float) and 0 < age <= 876000 and math.isfinite(age),
             "Invalid PR Hygiene max snapshot age")
+    positive_int(hygiene.setdefault("max_missing_prs_abs", 10))
+    pct = hygiene.setdefault("max_missing_prs_pct", 10.0)
+    require(type(pct) in (int, float) and 0 < pct <= 100, "Invalid PR Hygiene missing PR percentage")
+    decisions = object_keys(config.setdefault("decisions", {}), "",
+                            ("enabled", "base_url", "provider", "max_items_in_digest"))
+    require(type(decisions.setdefault("enabled", False)) is bool, "Invalid Decisions enabled flag")
+    https_url(decisions.setdefault("base_url", DECISIONS_ORIGIN))
+    require(decisions.setdefault("provider", "http") in ("http", "isolated_cli"), "Invalid Decisions provider")
+    require(positive_int(decisions.setdefault("max_items_in_digest", 5)) <= 20, "Invalid Decisions item limit")
     fields = object_keys(config["project_fields"], "release_gate health pr_hygiene_summary status "
                          "issue_type issue_type_epic_option", ("github_issue_type_name",))
     field_names = [string(fields[key]).casefold()
@@ -196,7 +207,7 @@ def validate_releases(data, config):
     object_keys(data, "schema_version team active_release active_gates releases epics pr_overrides")
     releases, gates, milestones = {}, {}, set()
     for release in sequence(data["releases"]):
-        object_keys(release, "id milestone theme target_date gates", ("protocol",))
+        object_keys(release, "id milestone theme target_date gates", ("protocol", "branches"))
         release_id = string(release["id"])
         require(SLUG.fullmatch(release_id) and release_id not in releases,
                 f"Invalid or duplicate release: {release_id}")
@@ -204,6 +215,7 @@ def validate_releases(data, config):
         require(milestone not in milestones, f"Duplicate milestone: {milestone}")
         milestones.add(milestone)
         string(release["theme"])
+        strings(release.get("branches", []))
         target_date(release["target_date"])
         if release.get("protocol") is not None:
             positive_int(release["protocol"])
@@ -258,4 +270,4 @@ def load_team(team, root=Path(".")):
     releases, gates, epics, overrides = validate_releases(release_data, config)
     return TeamConfig(team, config["display_name"], config["github"], config["pr_hygiene"],
                       config["project_fields"], config["status_mapping"], release_data["active_release"],
-                      release_data["active_gates"], releases, gates, epics, overrides)
+                      release_data["active_gates"], releases, gates, epics, overrides, config["decisions"])

@@ -130,7 +130,9 @@ def test_sync_exit_codes_distinguish_partial_from_fatal(state, capsys, monkeypat
     assert exit_code == code and HOSTILE not in json.dumps(data)
     assert data == {"ok": True, "team": "platform", "status": status, "open_prs": 4, "linked_prs": 1,
                     "unmapped_prs": 2, "unknown_prs": 1, "epics": 18,
-                    "github_read_errors": len(result["github_read_errors"])}
+                    "github_read_errors": len(result["github_read_errors"]),
+                    "decisions_available": False, "decisions_open": 0, "decisions_active_blocking": 0,
+                    "epics_overdue": 0, "epics_changed": 0}
 
 
 @pytest.mark.parametrize("error, error_code", [(IncompleteReadError(HOSTILE), "github_incomplete_read"),
@@ -231,3 +233,16 @@ def test_bot_safe_digest_reports_unsafe_drift_report_path(state, capsys, monkeyp
     code, data = bot_safe(capsys, ["digest", "--summary-only", "--include-drift", "--team", "platform",
                                    "--state-dir", root(state)])
     assert (code, data) == (2, {"ok": False, "error_code": "unsafe_state_path"})
+
+
+def test_bot_safe_small_lag_and_decisions_outage_do_not_set_partial(state, capsys, monkeypatch):
+    report = sync_result() | {"decisions": {"available": False, "open_count": 0, "active_blocking_count": 0,
+                                            "error": HOSTILE},
+                              "epics_overdue": 2, "epics_changed": 1}
+    report["pr_hygiene"].update(missing_prs_count=5, missing_prs_exceeded=False)
+    monkeypatch.setattr(cli, "GitHubClient", lambda allow_writes: None)
+    monkeypatch.setattr(cli, "sync", lambda *args, **kwargs: report)
+    code, data = bot_safe(capsys, ["sync", "--team", "platform", "--state-dir", root(state)])
+    assert code == 0 and data["status"] == "complete" and data["decisions_available"] is False
+    assert data["epics_overdue"] == 2 and data["epics_changed"] == 1
+    assert HOSTILE not in json.dumps(data)

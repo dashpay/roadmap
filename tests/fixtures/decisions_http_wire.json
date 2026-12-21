@@ -1,0 +1,209 @@
+{
+  "page": {
+    "items": [
+      {
+        "decision": {
+          "id": "D-12",
+          "visibility": "team",
+          "status": {
+            "state": "needsYou"
+          },
+          "question": "Redacted decision question",
+          "project": "dashpay/platform",
+          "links": [
+            {
+              "direction": "blocks",
+              "target": {
+                "kind": "epic",
+                "repo": "DASHPAY/Platform",
+                "number": 17,
+                "release": true
+              }
+            },
+            {
+              "direction": "blocks",
+              "target": {
+                "kind": "thread",
+                "thread": "Redacted thread metadata"
+              }
+            },
+            {
+              "direction": "blocks",
+              "target": {
+                "kind": "work",
+                "brief": "Redacted work brief"
+              }
+            }
+          ],
+          "frees": {
+            "pullRequests": 2
+          },
+          "whyItMatters": "Private rationale"
+        },
+        "level": "high"
+      },
+      {
+        "decision": {
+          "id": "D-3",
+          "visibility": "team",
+          "status": {
+            "state": "needsYou"
+          },
+          "question": "Redacted decision question",
+          "project": null,
+          "importance": {
+            "overridden": {
+              "level": "critical"
+            },
+            "level": "low"
+          }
+        }
+      },
+      {
+        "decision": {
+          "id": "D-2",
+          "visibility": "team",
+          "status": {
+            "state": "needsYou"
+          },
+          "question": "Redacted decision question",
+          "project": "dashpay/platform",
+          "importance": {
+            "overridden": null,
+            "level": "high"
+          },
+          "links": [
+            {
+              "direction": "blocks",
+              "target": {
+                "kind": "pullRequest",
+                "repo": "DASHPAY/Platform",
+                "number": 100
+              }
+            }
+          ]
+        }
+      },
+      {
+        "decision": {
+          "id": "D-8",
+          "visibility": "team",
+          "status": {
+            "state": "needsYou"
+          },
+          "question": "Redacted decision question",
+          "project": "dashpay/platform",
+          "links": [
+            {
+              "direction": "blocks",
+              "target": {
+                "kind": "pullRequest",
+                "repo": "DASHPAY/Platform",
+                "number": 101
+              }
+            }
+          ]
+        },
+        "level": "critical"
+      },
+      {
+        "decision": {
+          "id": "D-7",
+          "visibility": "team",
+          "status": {
+            "state": "needsYou"
+          },
+          "question": "Redacted decision question",
+          "project": null,
+          "links": [
+            {
+              "direction": "blocks",
+              "target": {
+                "kind": "epic",
+                "repo": "DASHPAY/Platform",
+                "number": 999
+              }
+            }
+          ]
+        },
+        "level": "low"
+      },
+      {
+        "decision": {
+          "id": "D-4",
+          "visibility": "team",
+          "status": {
+            "state": "needsYou"
+          },
+          "question": "Redacted decision question",
+          "project": null,
+          "links": [
+            {
+              "direction": "blockedBy",
+              "target": {
+                "kind": "epic",
+                "repo": "DASHPAY/Platform",
+                "number": 17
+              }
+            }
+          ]
+        },
+        "level": "critical"
+      },
+      {
+        "decision": {
+          "id": "L-1",
+          "visibility": "restricted",
+          "status": {
+            "state": "needsYou"
+          },
+          "question": "Redacted decision question",
+          "project": "dashpay/platform"
+        },
+        "level": "critical"
+      }
+    ],
+    "nextCursor": null
+  },
+  "roadmap": {
+    "categories": [
+      {
+        "category": {
+          "name": "Redacted"
+        },
+        "epics": [
+          {
+            "epic": {
+              "anchor": {
+                "repo": "dashpay/platform",
+                "number": 17
+              }
+            },
+            "inTheWay": {
+              "decisions": [
+                "D-3",
+                "D-4-unapproved",
+                "L-1",
+                "D-99"
+              ]
+            }
+          },
+          {
+            "epic": {
+              "anchor": {
+                "repo": "dashpay/platform",
+                "number": 999
+              }
+            },
+            "inTheWay": {
+              "decisions": [
+                "D-7"
+              ]
+            }
+          }
+        ]
+      }
+    ],
+    "uncategorized": []
+  }
+}

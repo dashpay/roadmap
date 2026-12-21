@@ -14,6 +14,7 @@ from pathlib import Path
 from .config import ConfigError, validate_team
 
 COMPONENT = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
+HISTORY_FILE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.json", re.ASCII)
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -250,6 +251,43 @@ class StateGuard:
                     os.unlink(temporary, dir_fd=parent)
                 except FileNotFoundError:
                     pass
+
+    def list_dir(self, subdir):
+        """List directory entries after verifying the path beneath the team root."""
+        parts = (*self.relative(subdir), "_")
+        try:
+            with self.parent(parts) as (parent, _, ancestors):
+                check_ancestry(ancestors)
+                return sorted(os.listdir(parent))
+        except FileNotFoundError:
+            return []
+
+    def unlink(self, target):
+        with self.parent(self.relative(target)) as (parent, name, ancestors):
+            self.unlink_regular(parent, name, ancestors)
+
+    @staticmethod
+    def unlink_regular(parent, name, ancestors):
+        check_target(parent, name)
+        check_ancestry(ancestors)
+        os.unlink(name, dir_fd=parent)
+        os.fsync(parent)
+
+    def prune_history(self, keep=30):
+        """Retain the newest daily snapshots; leave non-snapshot entries alone."""
+        try:
+            with self.parent(("history", "_")) as (parent, _, ancestors):
+                check_ancestry(ancestors)
+                regular = []
+                for name in os.listdir(parent):
+                    if HISTORY_FILE.fullmatch(name):
+                        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                            regular.append(name)
+                for name in sorted(regular, reverse=True)[max(0, keep):]:
+                    self.unlink_regular(parent, name, ancestors)
+        except FileNotFoundError:
+            pass
 
     def bootstrap_lock(self):
         return self.lock("bootstrap.lock")

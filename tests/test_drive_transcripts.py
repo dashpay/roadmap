@@ -189,6 +189,16 @@ def test_google_docs_export_and_text_subtitle_downloads(state):
     assert cursor["seen_ids_at_last_modified"] == sorted(row["id"] for row in files)
 
 
+def test_plain_transcript_heading_preserves_short_dialogue_after_gemini_placeholders():
+    notes = (
+        "A summary wasn't produced for this meeting.\n"
+        "Details weren't produced for this meeting.\n"
+        "Transcript\n"
+    )
+    assert drive_transcripts.is_empty_gemini_stub(notes)
+    assert not drive_transcripts.is_empty_gemini_stub(notes + "Alice: The release is waiting on review.\n")
+
+
 def test_enforces_ten_mebibyte_limit_and_utf8(state):
     files = [drive_file("big-meta", T1, size=MAX_BYTES + 1), drive_file("big-doc", T1, mime=GOOGLE_DOC),
              drive_file("binary", T1), drive_file("ok-file", T1)]
@@ -387,7 +397,7 @@ def test_cli_prints_only_counts_and_fixed_codes(state, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert hostile not in out and TOKEN not in out
     assert json.loads(out) == {"team": "platform", "status": "ok", "dry_run": False, "listed": 2,
-                               "already_processed": 0, "fetched": 1, "would_fetch": 0, "skipped": 1,
+                               "already_processed": 0, "fetched": 1, "would_fetch": 0, "skipped": 1, "skipped_stubs": 0,
                                "last_modified_time": T1}
     drive.files.append(drive_file("three", T2, name=hostile))
     assert cli.main(["fetch-transcripts", "--team", "platform", "--state-dir", root, "--dry-run"]) == 0

@@ -3,7 +3,8 @@
 
 import re
 from collections import Counter, defaultdict
-from datetime import UTC, date, datetime
+from copy import deepcopy
+from datetime import UTC, date, datetime, timedelta
 
 from .bootstrap import (
     FIELD,
@@ -15,8 +16,16 @@ from .bootstrap import (
     verified_epics,
 )
 from .config import REPO_PATTERN
+from .decisions import (
+    HIGH_SEVERITY_LEVELS,
+    active_epic,
+    read_decisions,
+    scope_decisions,
+    status_category,
+)
 from .github_client import IncompleteReadError, key_from_node, require
-from .pr_hygiene import isoformat, read_snapshot
+from .pr_hygiene import hygiene_degradation_reasons, isoformat, read_snapshot, timestamp
+from .state_guard import HISTORY_FILE, UnsafeStatePathError
 
 TRAILER = re.compile(r"^[ \t]*Roadmap:[ \t]*([a-z0-9._/-]+)[ \t]*\r?$",
                      re.IGNORECASE | re.MULTILINE | re.ASCII)
@@ -26,7 +35,12 @@ REFERENCE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 LATE = {"late", "very-late"}
-UNMAPPED_THRESHOLD = 5
+SNAPSHOT = "roadmap-state.json"
+FINISHED = {"done", "ignored"}
+
+
+class StaleSyncWriteError(ValueError):
+    """The state already contains an equally recent or newer sync."""
 
 
 def pr_key(identity):
@@ -128,39 +142,75 @@ def field_value(item, alias, kind, value):
     return entry[value]
 
 
-def epic_state(epic, issue, item, prs, complete):
+def epic_state(epic, issue, item, prs):
     def value(alias):
         return field_value(item, alias, "ProjectV2ItemFieldSingleSelectValue", "name") if item is not None else None
 
-    health = value("health")
-    reasons = set()
-    for pr in prs:
-        if pr["hygiene_status"] == "unknown":
-            reasons.add(pr["hygiene_error"])
-        elif not pr["draft"]:
-            reasons.update(pr["blockers"])
-    if not complete and not reasons:
-        reasons.add("Incomplete GitHub or PR Hygiene data")
-    late = sum(pr["lateness"] in LATE for pr in prs)
-    if not complete:
-        derived, summary = "Unknown", "Unknown (incomplete PR Hygiene or GitHub data)"
-    else:
-        derived = ("Blocked" if health == "Blocked" or any(pr["objectors"] for pr in prs)
-                   else "At Risk" if late or health == "At Risk" else "On Track")
-        stages = Counter(pr["stage"] for pr in prs)
-        detail = ", ".join(f"{count} {stage}" for stage, count in sorted(stages.items()))
-        noun = "PR" if len(prs) == 1 else "PRs"
-        summary = f"{len(prs)} open {noun}, {late} late" + (f" ({detail})" if detail else "")
     return {
         "key": epic["key"], "issue_number": issue["number"] if issue else None,
         "issue_url": issue_url(key_from_node(issue)) if issue else None,
         "project_item_id": item["id"] if item else None,
         "title": issue["title"] if issue else epic["title"], "release": epic["release"],
         "gate": value("gate") if item is not None else epic["gate"], "status": value("status"),
-        "health": health, "derived_health": derived, "hygiene_complete": complete,
-        "owners": epic["owners"], "linked_prs": prs, "pr_hygiene_summary": summary[:160],
-        "blocked_reasons": sorted(reasons),
+        "health": value("health"), "owners": epic["owners"], "linked_prs": prs,
     }
+
+
+def known_prs(prs):
+    return [pr for pr in prs if pr["hygiene_status"] != "unknown"]
+
+
+def derive_epic(epic, config, now, hard_degraded, decisions):
+    prs, health = epic["linked_prs"], epic["health"]
+    known = known_prs(prs)
+    pending = len(prs) - len(known)
+    complete = not hard_degraded and not pending
+    display = not hard_degraded and (not prs or bool(known))
+    finished = status_category(config, epic) in FINISHED
+    target = config.gates.get(epic["gate"], {}).get("target_date")
+    days = (now.date() - date.fromisoformat(target)).days if target else 0
+    overdue = days > 0 and not finished
+    reasons = {reason for pr in known if not pr["draft"] for reason in pr["blockers"]}
+    reasons.update(pr.get("hygiene_error", "Incomplete PR Hygiene data") for pr in prs
+                   if pr["hygiene_status"] == "unknown")
+    if not display and not reasons:
+        reasons.add("Incomplete GitHub or PR Hygiene data")
+    if overdue:
+        reasons.add(f"Gate overdue by {days}d (target {target})")
+
+    late = sum(pr["lateness"] in LATE for pr in known)
+    objected = any(pr["objectors"] for pr in known)
+    decision_risk = any(row["level"] in HIGH_SEVERITY_LEVELS and row["blocks_active_gate"] for row in decisions)
+    if not display:
+        derived, summary = "Unknown", "Unknown (incomplete PR Hygiene or GitHub data)"
+    else:
+        if finished:
+            derived = "Blocked" if objected else "At Risk" if late else health or "On Track"
+        elif health == "Blocked" or objected:
+            derived = "Blocked"
+        elif overdue or late or health == "At Risk" or decision_risk:
+            derived = "At Risk"
+        else:
+            derived = "On Track"
+        stages = Counter(pr["stage"] for pr in known if isinstance(pr["stage"], str) and pr["stage"])
+        detail = ", ".join(f"{count} {stage}" for stage, count in sorted(stages.items()))
+        noun = "PR" if len(known) == 1 else "PRs"
+        summary = f"{len(known)} open {noun}, {late} late"
+        if detail:
+            summary += f" ({detail})"
+        suffix = f", {pending} pending hygiene" if pending else ""
+        summary = summary[:160 - len(suffix)] + suffix
+    epic.update(
+        derived_health=derived, hygiene_complete=complete, display_complete=display,
+        overdue=overdue, days_overdue=days if overdue else None,
+        health_stale=health == "On Track" and derived in {"At Risk", "Blocked"},
+        open_decision_ids=sorted(row["id"] for row in decisions),
+        pending_hygiene_prs_count=pending, pr_hygiene_summary=summary, blocked_reasons=sorted(reasons),
+        changed_since_baseline=False,
+        needs_attention=not finished and (overdue or derived in {"At Risk", "Blocked", "Unknown"}
+                                          or bool(decisions)
+                                          or any(pr["hygiene_status"] == "needs_attention" for pr in known)),
+    )
 
 
 def gate_states(config, epics, now, sources_complete):
@@ -186,13 +236,13 @@ def gate_states(config, epics, now, sources_complete):
     return result
 
 
-def owner_states(config, epics, unmapped, hygiene, prs, prs_complete):
+def owner_states(config, epics, unmapped, hygiene, prs, hard_degraded):
     owners, display = defaultdict(list), {}
     for epic in epics:
         for login in epic["owners"]:
             owners[login.casefold()].append(epic)
             display.setdefault(login.casefold(), login)
-    complete = all(hygiene.repo_available(repo) for repo in config.repos)
+    complete = not hard_degraded and all(hygiene.repo_available(repo) for repo in config.repos)
     limits = {repo: hygiene.repo_data.get(repo, {}).get("slot_limit") for repo in config.repos}
     known_limits = {limit for limit in limits.values() if type(limit) is int and limit > 0}
     result = []
@@ -203,7 +253,7 @@ def owner_states(config, epics, unmapped, hygiene, prs, prs_complete):
         owes = {owed["pr"].lower() for owed in person.get("owes", [])
                 if owed["pr"].split("#")[0].lower() in config.repos}
         authored = [pr for pr in prs if (pr["author"] or "").casefold() == login]
-        lateness_complete = hygiene.available and prs_complete and all(
+        lateness_complete = complete and all(
             pr["hygiene_status"] != "unknown" for pr in authored
         )
         result.append({
@@ -220,8 +270,10 @@ def owner_states(config, epics, unmapped, hygiene, prs, prs_complete):
     return result
 
 
-def recommendations(config, epics, owners, unmapped, github_prs, github_complete):
+def recommendations(config, epics, owners, github_prs, previous_actions=()):
     actions = []
+    known_merge_ready = {(action["epic_key"], pr_key) for action in previous_actions
+                         if action["kind"] == "merge_ready" for pr_key in action["pr_keys"]}
 
     def add(kind, priority, summary, *, epic_key=None, pr_keys=(), actors=()):
         ordered_actors = sorted(set(actors), key=lambda actor: (actor.casefold(), actor))
@@ -230,15 +282,17 @@ def recommendations(config, epics, owners, unmapped, github_prs, github_complete
 
     for epic in epics:
         gate = config.gates.get(epic["gate"], {})
-        if (not epic["hygiene_complete"] or epic["gate"] not in config.active_gates or not gate.get("blocking")
+        if (not epic["display_complete"] or epic["gate"] not in config.active_gates or not gate.get("blocking")
                 or epic["status"] in config.status_mapping["ignored"]):
             continue
-        for pr in epic["linked_prs"]:
-            live = github_prs[(pr["repo"], pr["number"])]
+        for pr in known_prs(epic["linked_prs"]):
+            live = github_prs.get((pr["repo"], pr["number"])) if github_prs is not None else None
             if pr["draft"]:
                 continue
-            if (pr["stage"] == "mergeable" and live["mergeable"] == "MERGEABLE"
-                    and live["reviewDecision"] not in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}):
+            merge_ready = (live["mergeable"] == "MERGEABLE"
+                           and live["reviewDecision"] not in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}
+                           if live is not None else (epic["key"], pr["key"]) in known_merge_ready)
+            if pr["stage"] == "mergeable" and merge_ready:
                 add("merge_ready", "high", f"Land {pr['key']} for {epic['title']}", epic_key=epic["key"],
                     pr_keys=[pr["key"]], actors=[pr["author"]] if pr["author"] else epic["owners"])
             if pr["lateness"] in LATE:
@@ -253,16 +307,265 @@ def recommendations(config, epics, owners, unmapped, github_prs, github_complete
     for owner in owners:
         if owner["slot_capped"]:
             add("slot_capped", "medium", f"{owner['login']} has reached a review slot limit", actors=[owner["login"]])
-    if github_complete and len(unmapped) >= UNMAPPED_THRESHOLD:
-        add("unmapped_prs", "low", f"Map {len(unmapped)} in-scope PRs to roadmap epics",
-            pr_keys=[pr["key"] for pr in unmapped])
     ranks = {"high": 0, "medium": 1, "low": 2}
     return sorted(actions, key=lambda row: (ranks[row["priority"]], row["kind"], row["epic_key"] or "",
                                            row["pr_keys"], row["actors"]))
 
 
-def sync(config, state, client, *, sync_project=False, apply=False, hygiene_reader=read_snapshot, now=None):
+
+def in_scope_prs(snapshot):
+    linked = {pr["key"]: pr for epic in snapshot["epics"] for pr in epic["linked_prs"]}
+    return linked, {pr["key"]: pr for pr in snapshot["unmapped_prs"] if pr["key"] not in linked}
+
+
+def missing_hygiene(config, snapshot):
+    hygiene = snapshot["pr_hygiene"]
+    linked, unmapped = in_scope_prs(snapshot)
+    rows = (linked | unmapped).values()
+    in_scope = sum(pr.get("hygiene_error") == "missing_from_pr_hygiene" for pr in rows)
+    missing = hygiene.get("missing_prs_count")
+    total = snapshot.get("totals", {}).get("open_prs")
+    if type(missing) is int and type(total) is int:
+        max_count = config.pr_hygiene.get("max_missing_prs_abs", 10)
+        max_pct = config.pr_hygiene.get("max_missing_prs_pct", 10.0)
+        hygiene["missing_prs_exceeded"] = missing > max_count or (total > 0 and 100 * missing / total > max_pct)
+    hygiene["missing_prs_in_scope_count"] = in_scope
+
+
+def active_pr_keys(config, snapshot, live_prs):
+    active = {pr["key"] for epic in snapshot["epics"]
+              if epic["release"] == config.active_release and active_epic(config, epic)
+              for pr in epic["linked_prs"]}
+    release = config.releases[config.active_release]
+    if live_prs is not None:
+        active.update(pr_key(identity) for identity, pr in live_prs.items()
+                      if (pr["milestone"] or {}).get("title") == release["milestone"]
+                      or pr["baseRefName"] in release.get("branches", ()))
+    return active
+
+
+def board_freshness(snapshot):
+    linked, unmapped = in_scope_prs(snapshot)
+    total = len(linked) + len(unmapped)
+    epics = snapshot["epics"]
+    stale = sorted(epic["key"] for epic in epics if epic["health_stale"])
+    overdue = sorted(epic["key"] for epic in epics if epic["overdue"])
+    return {
+        "linked_in_scope_prs": len(linked), "unmapped_in_scope_prs": len(unmapped), "total_in_scope_prs": total,
+        "pr_linkage_pct": round(100 * len(linked) / total, 1) if total else 0.0,
+        "stale_health_epics_count": len(stale), "stale_health_epic_keys": stale,
+        "overdue_epics_count": len(overdue), "overdue_epic_keys": overdue,
+        "unset_status_epics_count": sum(epic["status"] is None for epic in epics),
+        "pending_hygiene_prs_count": sum(pr["hygiene_status"] == "unknown" for pr in (linked | unmapped).values()),
+    }
+
+
+def derive_snapshot(snapshot, config, decisions_result, *, live_prs=None):
+    now, _ = timestamp(snapshot["generated_at"])
+    missing_hygiene(config, snapshot)
+    hard_degraded = bool(hygiene_degradation_reasons(snapshot))
+    epics = snapshot["epics"]
+    decisions = scope_decisions(decisions_result, config, epics, active_pr_keys(config, snapshot, live_prs))
+    snapshot["decisions"] = decisions
+    decisions_by_epic = defaultdict(list)
+    for decision in decisions["items"]:
+        for key in decision["epic_keys"]:
+            decisions_by_epic[key].append(decision)
+    for epic in epics:
+        derive_epic(epic, config, now, hard_degraded, decisions_by_epic[epic["key"]])
+    errors = snapshot["github_read_errors"]
+    snapshot["coverage"] = {
+        "project": "project" not in errors, "epic_links": "epic_links" not in errors,
+        "repos_complete": not bool(errors.keys() & config.repos.keys()),
+        "hygiene_display": not hard_degraded and all(epic["display_complete"] for epic in epics),
+        "decisions": decisions["available"], "decision_anchors": decisions["anchors_available"],
+    }
+    snapshot["active_release_pr_classification_complete"] = (
+        live_prs is not None and snapshot["coverage"]["repos_complete"]
+    )
+    snapshot["gates"] = gate_states(config, epics, now, not hard_degraded)
+    snapshot["board_freshness"] = board_freshness(snapshot)
+    return hard_degraded
+
+
+def recompute_snapshot_for_preview(legacy_snapshot, config, decisions_result):
+    """Recompute derived signals from local data while preserving snapshot identity and citations."""
+    snapshot = deepcopy(legacy_snapshot)
+    hard_degraded = derive_snapshot(snapshot, config, decisions_result)
+    if hard_degraded:
+        for owner in snapshot["owners"]:
+            owner.update(hygiene_available=False, slot_capped=None, late_prs_count=None,
+                         owed_reviews_count=None, active_prs=None, slot_limit=None)
+    snapshot["recommended_actions"] = recommendations(
+        config, snapshot["epics"], snapshot["owners"], None, snapshot["recommended_actions"],
+    )
+    apply_delta(snapshot, None, "none", config)
+    return snapshot
+
+
+def read_saved_snapshot(state, path):
+    try:
+        value = state.read_json(path)
+    except UnsafeStatePathError:
+        raise
+    except (FileNotFoundError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def snapshot_time(snapshot):
+    try:
+        return timestamp(snapshot.get("generated_at")) if snapshot is not None else None
+    except ValueError:
+        return None
+
+
+def valid_baseline(snapshot, current, *, day):
+    stamp = snapshot_time(snapshot)
+    if not stamp or stamp >= snapshot_time(current) or stamp[0].date() != day:
+        return False
+    if type(snapshot.get("schema_version")) is not int or any(
+        snapshot.get(key) != current[key] for key in ("schema_version", "team", "project_url", "active_release")
+    ):
+        return False
+    coverage, epics = snapshot.get("coverage"), snapshot.get("epics")
+    if (not isinstance(coverage, dict) or not isinstance(epics, list)
+            or any(not isinstance(epic, dict) or not isinstance(epic.get("key"), str) for epic in epics)):
+        return False
+    return True
+
+
+def required_domains(config):
+    domains = {"project", "epic_links", "repos_complete", "hygiene_display"}
+    if config.decisions.get("enabled"):
+        domains.update(("decisions", "decision_anchors"))
+    return domains
+
+
+def weakened(previous, current, config):
+    return any(previous["coverage"].get(key) is True and current["coverage"].get(key) is not True
+               for key in required_domains(config))
+
+
+def prior_day_baseline(state, current, today, config):
+    earliest = (today - timedelta(days=14)).isoformat()
+    for name in reversed(state.list_dir("history")):
+        if not HISTORY_FILE.fullmatch(name) or not earliest <= name[:-5] < today.isoformat():
+            continue
+        try:
+            day = date.fromisoformat(name[:-5])
+            candidate = read_saved_snapshot(state, f"history/{name}")
+        except (UnsafeStatePathError, ValueError):
+            continue
+        if valid_baseline(candidate, current, day=day) and any(
+            candidate["coverage"].get(key) is True and current["coverage"].get(key) is True
+            for key in required_domains(config)
+        ):
+            return candidate
+    return None
+
+
+def apply_delta(snapshot, baseline, kind, config):
+    decisions = {"decisions", "decision_anchors"}
+    manual = {"project", "epic_links"}
+    derived = manual | {"repos_complete", "hygiene_display"}
+    if config.decisions.get("enabled"):
+        derived |= decisions
+    inputs = {
+        "status": manual, "health": manual, "gate": manual, "derived_health": derived,
+        "linked_prs": {"epic_links", "repos_complete"},
+        "open_decision_ids": {"epic_links", "repos_complete"} | decisions,
+        "decisions": {"epic_links"} | decisions,
+    }
+    compared = {field: baseline is not None and all(
+        source["coverage"].get(key) is True for source in (snapshot, baseline) for key in domains
+    ) for field, domains in inputs.items()}
+    before = {epic["key"]: epic for epic in baseline["epics"]} if baseline is not None else {}
+    changes = {}
+    for epic in snapshot["epics"]:
+        prior = before.get(epic["key"])
+        if prior is None:
+            continue
+        fields = {}
+        for field in inputs:
+            if field == "decisions" or not compared[field] or field not in prior:
+                continue
+            old, new = prior[field], epic[field]
+            if field == "derived_health" and (
+                prior.get("hygiene_complete") is not True or epic.get("hygiene_complete") is not True
+                or "Unknown" in (old, new)
+            ):
+                continue
+            if field == "linked_prs":
+                if not isinstance(old, list) or any(not isinstance(pr, dict) or not isinstance(pr.get("key"), str)
+                                                    for pr in old):
+                    continue
+                old, new = (sorted({pr["key"] for pr in rows}) for rows in (old, new))
+            if old != new:
+                fields[field] = {"before": old, "after": new}
+        if fields:
+            changes[epic["key"]] = fields
+            epic["changed_since_baseline"] = True
+            epic["needs_attention"] |= status_category(config, epic) not in FINISHED
+
+    old_ids, new_ids = set(), set()
+    if compared["decisions"]:
+        for ids, source in ((old_ids, baseline), (new_ids, snapshot)):
+            block = source.get("decisions")
+            items = block.get("items") if isinstance(block, dict) else None
+            if not isinstance(items, list) or any(not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                                                  for item in items):
+                compared["decisions"] = False
+                break
+            ids.update(item["id"] for item in items)
+    snapshot["delta"] = {
+        "baseline_kind": kind, "baseline_generated_at": baseline["generated_at"] if baseline else None,
+        "compared_fields": compared, "epic_changes": changes,
+        "decisions_added_to_scope": sorted(new_ids - old_ids) if compared["decisions"] else [],
+        "decisions_removed_from_scope": sorted(old_ids - new_ids) if compared["decisions"] else [],
+    }
+
+
+def publish_snapshot(state, snapshot, config, warnings):
+    now = snapshot_time(snapshot)
+    today = now[0].date()
+    previous = read_saved_snapshot(state, SNAPSHOT)
+    previous_time = snapshot_time(previous)
+    if previous_time is not None and previous_time >= now:
+        raise StaleSyncWriteError("A newer or equally recent roadmap snapshot already exists")
+    archive_path = f"history/{today}.json"
+    history_error = None
+    baseline = archive = None
+    try:
+        baseline = prior_day_baseline(state, snapshot, today, config)
+        archive = read_saved_snapshot(state, archive_path)
+    except (OSError, UnsafeStatePathError) as exc:
+        history_error = exc
+    kind = "prior_day" if baseline is not None else "none"
+    if not valid_baseline(archive, snapshot, day=today):
+        archive = None
+    if baseline is None and valid_baseline(previous, snapshot, day=today):
+        baseline = archive if archive is not None and weakened(archive, previous, config) else previous
+        kind = "same_day"
+    apply_delta(snapshot, baseline, kind, config)
+    state.write_json(SNAPSHOT, snapshot)
+    try:
+        if history_error is not None:
+            raise history_error
+        if archive is None or not weakened(archive, snapshot, config):
+            state.write_json(archive_path, snapshot)
+        state.prune_history(keep=30)
+    except UnsafeStatePathError:
+        warnings.append("history_unsafe_path")
+    except OSError:
+        warnings.append("history_write_failed")
+
+
+def sync(config, state, client, *, sync_project=False, apply=False, hygiene_reader=read_snapshot,
+         decisions_reader=None, now=None):
     state.validate()
+    started_at = now or datetime.now(UTC)
+    decisions_reader = decisions_reader or read_decisions
     warnings, github_errors = [], {}
     github, fields = config.github, config.project_fields
     project_id, summary_field, attachments, verified, links = None, None, {}, {}, {}
@@ -311,7 +614,6 @@ def sync(config, state, client, *, sync_project=False, apply=False, hygiene_read
             github_errors[repo] = str(exc)
 
     hygiene = hygiene_reader(config.pr_hygiene, config.repos, now=now)
-    now = now or datetime.now(UTC)
     linked, unmapped, all_prs = defaultdict(list), [], []
     for identity, live in sorted(live_prs.items()):
         pr = pull_state(live, identity, hygiene)
@@ -323,60 +625,67 @@ def sync(config, state, client, *, sync_project=False, apply=False, hygiene_read
         elif is_in_scope(config, identity[0], live):
             unmapped.append(pr)
 
-    github_complete = not github_errors
-    scopes_complete = github_complete and hygiene.available
     epics, summary_updates = [], []
     for key, epic in config.epics.items():
         issue = verified.get(key)
         item = attachments.get(issue["id"]) if issue else None
-        prs = linked[key]
-        complete = scopes_complete and all(pr["hygiene_status"] != "unknown" for pr in prs)
-        record = epic_state(epic, issue, item, prs, complete)
-        epics.append(record)
-        if (sync_project and complete and summary_field and item and not item["isArchived"]
-                and field_value(item, "summary", "ProjectV2ItemFieldTextValue", "text") != record["pr_hygiene_summary"]):
-            summary_updates.append({"epic_key": key, "item_id": item["id"],
-                                    "value": record["pr_hygiene_summary"]})
+        epics.append(epic_state(epic, issue, item, linked[key]))
 
-    prs_complete = not github_errors.keys() & config.repos.keys()
-    owners = owner_states(config, epics, unmapped, hygiene, all_prs, prs_complete)
     unknown = sum(pr["hygiene_status"] == "unknown" for pr in all_prs)
     totals = {"open_prs": len(all_prs), "linked_prs": len({pr["key"] for prs in linked.values() for pr in prs}),
               "unmapped_prs": len(unmapped), "unknown_prs": unknown}
     missing = sum(pr.get("hygiene_error") == "missing_from_pr_hygiene" for pr in all_prs)
     snapshot = {
         "schema_version": 1, "team": config.team, "active_release": config.active_release,
-        "active_gates": config.active_gates, "generated_at": isoformat(now), "project_url": config.project_url,
+        "active_gates": config.active_gates, "generated_at": isoformat(started_at), "project_url": config.project_url,
         "pr_hygiene": hygiene.metadata() | {"dashboard_url": config.pr_hygiene["dashboard_url"],
                                            "missing_prs_count": missing},
-        "releases": list(config.releases.values()), "gates": gate_states(config, epics, now, scopes_complete),
-        "epics": epics, "owners": owners, "unmapped_prs": unmapped,
-        "recommended_actions": recommendations(config, epics, owners, unmapped, live_prs, github_complete),
+        "releases": list(config.releases.values()), "epics": epics, "unmapped_prs": unmapped,
         "github_read_errors": github_errors, "totals": totals,
     }
-    state.write_json("roadmap-state.json", snapshot)
+    hard_degraded = derive_snapshot(snapshot, config, decisions_reader(config.decisions), live_prs=live_prs)
+    owners = owner_states(config, epics, unmapped, hygiene, all_prs, hard_degraded)
+    snapshot["owners"] = owners
+    snapshot["recommended_actions"] = recommendations(config, epics, owners, live_prs)
 
-    applied = []
-    if apply and sync_project and summary_updates:
-        live_field = named_fields(client.fields(project_id)).get(fields["pr_hygiene_summary"].casefold())
-        check_field(live_field, FIELD, "TEXT", fields["pr_hygiene_summary"])
-        require(live_field["id"] == summary_field["id"], "PR Hygiene Summary field changed since planning")
-        for update in summary_updates:
-            item = client.project_item(update["item_id"], {"summary": live_field["name"]})
-            if not item or item["isArchived"] or item["project"]["id"] != project_id:
-                continue
-            if field_value(item, "summary", "ProjectV2ItemFieldTextValue", "text") == update["value"]:
-                continue
-            client.update_item(project_id, item["id"], live_field["id"], {"text": update["value"]})
-            readback = client.project_item(item["id"], {"summary": live_field["name"]})
-            require(readback and field_value(readback, "summary", "ProjectV2ItemFieldTextValue", "text")
-                    == update["value"], "PR Hygiene Summary write did not persist")
-            applied.append(update["epic_key"])
+    if sync_project and summary_field is not None:
+        for record in epics:
+            issue = verified.get(record["key"])
+            item = attachments.get(issue["id"]) if issue else None
+            if (record["hygiene_complete"] and item and not item["isArchived"]
+                    and field_value(item, "summary", "ProjectV2ItemFieldTextValue", "text")
+                    != record["pr_hygiene_summary"]):
+                summary_updates.append({"epic_key": record["key"], "item_id": item["id"],
+                                        "value": record["pr_hygiene_summary"]})
+
+    with state.lock("sync.lock"):
+        publish_snapshot(state, snapshot, config, warnings)
+
+        applied = []
+        if apply and sync_project and summary_updates:
+            live_field = named_fields(client.fields(project_id)).get(fields["pr_hygiene_summary"].casefold())
+            check_field(live_field, FIELD, "TEXT", fields["pr_hygiene_summary"])
+            require(live_field["id"] == summary_field["id"], "PR Hygiene Summary field changed since planning")
+            for update in summary_updates:
+                item = client.project_item(update["item_id"], {"summary": live_field["name"]})
+                if not item or item["isArchived"] or item["project"]["id"] != project_id:
+                    continue
+                if field_value(item, "summary", "ProjectV2ItemFieldTextValue", "text") == update["value"]:
+                    continue
+                client.update_item(project_id, item["id"], live_field["id"], {"text": update["value"]})
+                readback = client.project_item(item["id"], {"summary": live_field["name"]})
+                require(readback and field_value(readback, "summary", "ProjectV2ItemFieldTextValue", "text")
+                        == update["value"], "PR Hygiene Summary write did not persist")
+                applied.append(update["epic_key"])
 
     if sync_project and summary_field is None:
         warnings.append("PR Hygiene Summary field is unavailable. Run bootstrap to review missing fields")
     return {
         "team": config.team, "github_read_errors": github_errors, "pr_hygiene": snapshot["pr_hygiene"],
         **totals, "epics": len(epics),
+        "decisions": {key: snapshot["decisions"][key] for key in
+                      ("available", "anchors_available", "error", "open_count", "active_blocking_count")},
+        "epics_overdue": snapshot["board_freshness"]["overdue_epics_count"],
+        "epics_changed": len(snapshot["delta"]["epic_changes"]),
         "summary_updates": summary_updates, "applied_summaries": applied, "warnings": warnings,
     }

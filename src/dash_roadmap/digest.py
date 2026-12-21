@@ -5,7 +5,7 @@ import re
 import unicodedata
 
 from .config import ConfigError, https_url, pr_identity
-from .pr_hygiene import timestamp
+from .pr_hygiene import hygiene_degradation_reasons, timestamp
 
 LIMIT = 3900
 PROJECT = re.compile(r"https://github\.com/orgs/[A-Za-z0-9][A-Za-z0-9-]*/projects/[1-9][0-9]*")
@@ -61,26 +61,20 @@ def valid_timestamp(value):
 def freshness(state):
     hygiene = state["pr_hygiene"]
     generated = valid_timestamp(hygiene.get("generated_at"))
-    stale = len(hygiene.get("stale_repos", []))
-    expired = len(hygiene.get("expired_repos", []))
-    missing = hygiene.get("missing_prs_count", 0)
-    errors = len(state.get("github_read_errors", {}))
-    warning = []
-    if not hygiene["available"]:
-        warning.append("PR Hygiene snapshot unavailable")
-    if hygiene.get("mixed_snapshots"):
-        warning.append("mixed snapshot timestamps")
-    if stale or expired:
-        warning.append(f"{stale} stale and {expired} expired repositories")
-    if type(missing) is int and missing:
-        warning.append(f"{missing} GitHub PRs missing from PR Hygiene")
-    if errors:
-        warning.append(f"{errors} incomplete GitHub reads")
-    if any(not epic["hygiene_complete"] for epic in state["epics"]) and not warning:
-        warning.append("incomplete PR Hygiene")
+    warning = hygiene_degradation_reasons(state)
     if warning:
         return "Warning: " + ", ".join(warning) + ". Dependent actions and summaries are suppressed."
-    return f"PR Hygiene as of {generated}" if generated else "Warning: PR Hygiene timestamp unavailable."
+    missing = hygiene.get("missing_prs_count", 0)
+    freshness = f"PR Hygiene as of {generated}" if generated else "PR Hygiene timestamp unavailable"
+    if type(missing) is int and missing > 0:
+        freshness += f" ({missing} newly opened PRs pending next scrape)"
+    return freshness
+
+
+def decisions_warning(state):
+    decisions = state.get("decisions")
+    return bool(decisions is not None and not decisions.get("available")
+                and decisions.get("error") != "decisions_disabled")
 
 
 def drift_line(finding, safe, markdown):
@@ -138,6 +132,12 @@ def body_lines(state, markdown, drift=()):
         yield f"{bold}{safe('Meeting & standup drift')}{bold}", True
         for finding in drift:
             yield drift_line(finding, safe, markdown), False
+    freshness = state.get("board_freshness")
+    if freshness is not None:
+        linked = count(freshness["linked_in_scope_prs"])
+        total = count(freshness["total_in_scope_prs"])
+        stale = count(freshness["stale_health_epics_count"])
+        yield f"Board freshness · {linked}/{total} in-scope PRs linked · {stale} epics with stale Health", False
     if state["unmapped_prs"]:
         yield f"{bold}Unmapped PRs ({len(state['unmapped_prs'])}){bold}", True
         for pr in state["unmapped_prs"]:
@@ -168,6 +168,8 @@ def render(state, format_="slack", *, dashboard_url=DEFAULT_DASHBOARD, drift=Non
     findings, drift_warnings = (drift[0], drift[1]) if drift else ((), ())
     if drift_warnings:
         header += "\n" + plain("Drift warning: " + "; ".join(drift_warnings) + ".", markdown=markdown)
+    if decisions_warning(state):
+        header += "\nDecisions register unavailable."
     footer = " · ".join((link(state["project_url"], "Roadmap Project", markdown),
                          link(dashboard_url, "PR Hygiene dashboard", markdown)))
     budget = LIMIT - 1 - size(header) - size(footer) - size("\n\n\n\n")
@@ -233,7 +235,7 @@ def summary(state, drift=None):
     active = set(state["active_gates"])
     gates = [gate for gate in state["gates"] if gate["name"] in active]
     findings, drift_warnings, rejected = drift if drift else ((), (), 0)
-    warnings = int(freshness(state).startswith("Warning")) + len(drift_warnings)
+    warnings = int(bool(hygiene_degradation_reasons(state))) + int(decisions_warning(state)) + len(drift_warnings)
     return {
         "team": state["team"], "status": "warning" if warnings else "ok", **pr_counts(state),
         "epics_done": sum(count(gate["epics_done"]) for gate in gates),
