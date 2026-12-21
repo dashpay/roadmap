@@ -603,7 +603,7 @@ class OrcaDriveClient:
 STUB_REASON = "empty_gemini_stub"
 STUB_SUMMARY = "a summary wasn't produced for this meeting"
 STUB_DETAILS = "details weren't produced for this meeting"
-TRANSCRIPT_HEADING = re.compile(r"^#{1,6}[ \t]+\*{0,2}transcript\*{0,2}[ \t]*$", re.IGNORECASE)
+TRANSCRIPT_HEADING = re.compile(r"^(?:#{1,6}[ \t]+)?\*{0,2}transcript\*{0,2}[ \t]*$", re.IGNORECASE)
 STUB_HEADING = re.compile(
     r"(?:summary|next steps|details|no suggested next steps\.?|notes by gemini|"
     r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{1,2},? \d{4}(?:.*)?)",

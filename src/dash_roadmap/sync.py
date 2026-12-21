@@ -1,7 +1,6 @@
 
 """Build the deterministic roadmap snapshot and plan bot-owned summary updates."""
 
-import json
 import re
 from collections import Counter, defaultdict
 from copy import deepcopy
@@ -407,7 +406,9 @@ def recompute_snapshot_for_preview(legacy_snapshot, config, decisions_result):
 def read_saved_snapshot(state, path):
     try:
         value = state.read_json(path)
-    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+    except UnsafeStatePathError:
+        raise
+    except (FileNotFoundError, ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -490,7 +491,10 @@ def apply_delta(snapshot, baseline, kind, config):
             if field == "decisions" or not compared[field] or field not in prior:
                 continue
             old, new = prior[field], epic[field]
-            if field == "derived_health" and "Unknown" in (old, new):
+            if field == "derived_health" and (
+                prior.get("hygiene_complete") is not True or epic.get("hygiene_complete") is not True
+                or "Unknown" in (old, new)
+            ):
                 continue
             if field == "linked_prs":
                 if not isinstance(old, list) or any(not isinstance(pr, dict) or not isinstance(pr.get("key"), str)

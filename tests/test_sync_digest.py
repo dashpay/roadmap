@@ -22,7 +22,8 @@ from dash_roadmap.drift import (
 from dash_roadmap.drive_transcripts import CURSOR, empty_cursor
 from dash_roadmap.github_client import IncompleteReadError
 from dash_roadmap.pr_hygiene import read_snapshot
-from dash_roadmap.sync import epic_keys, sync
+from dash_roadmap.state_guard import UnsafeStatePathError
+from dash_roadmap.sync import epic_keys, read_saved_snapshot, sync
 
 EPIC = "5.2/pq-dashpay"
 PRIMARY = "dashpay/platform"
@@ -671,6 +672,41 @@ def test_small_lag_keeps_known_actions_and_strict_writeback(platform, state):
     kinds = {row["kind"] for row in snapshot["recommended_actions"]}
     assert {"merge_ready", "late_blocking_pr"} <= kinds and "unmapped_prs" not in kinds
     assert "pending next scrape" in render(snapshot)
+
+
+@pytest.mark.parametrize(("before", "after", "change"), [
+    ("blocked", "missing", None),
+    ("missing", "blocked", None),
+    ("blocked", "clear", {"before": "Blocked", "after": "On Track"}),
+])
+def test_health_delta_requires_complete_hygiene_for_both_epic_records(platform, state, before, after, change):
+    github, feed = GitHub(platform), make_feed(platform)
+    github.repo_reads[PRIMARY] = [live_pr(PRIMARY, 6807), live_pr(PRIMARY, 6808, "Fixes #17")]
+    github.repo_reads[PRIMARY] += [live_pr(PRIMARY, number, base="master") for number in range(900, 908)]
+    known = [hygiene_pr(PRIMARY, pr["number"]) for pr in github.repo_reads[PRIMARY] if pr["number"] != 6808]
+    clear = hygiene_pr(PRIMARY, 6808)
+    rows = {"blocked": [clear | {"objectors": ["Reviewer"]}], "clear": [clear], "missing": []}
+    for minute, coverage in enumerate((before, after)):
+        feed["prs"]["prs"] = known + rows[coverage]
+        read(platform, state, github, feed, now=NOW + timedelta(minutes=minute))
+        epic = snapshot_epic(state)
+        assert epic["display_complete"] and epic["hygiene_complete"] is (coverage != "missing")
+        assert epic["derived_health"] == ("Blocked" if coverage == "blocked" else "On Track")
+
+    delta = state.read_json("roadmap-state.json")["delta"]
+    assert delta["compared_fields"]["derived_health"]
+    assert delta["epic_changes"].get(EPIC, {}).get("derived_health") == change
+    assert snapshot_epic(state)["changed_since_baseline"] is (change is not None)
+
+
+def test_read_saved_snapshot_treats_decode_errors_as_absent_and_propagates_unsafe_paths(state, monkeypatch):
+    unsafe = UnsafeStatePathError("unsafe snapshot path")
+    read_json = Mock(side_effect=[unsafe, ValueError("oversized decimal integer")])
+    monkeypatch.setattr(state, "read_json", read_json)
+    with pytest.raises(UnsafeStatePathError) as exc_info:
+        read_saved_snapshot(state, "roadmap-state.json")
+    assert exc_info.value is unsafe
+    assert read_saved_snapshot(state, "roadmap-state.json") is None
 
 
 @pytest.mark.parametrize("failure", [OSError("disk"), "unsafe"])
