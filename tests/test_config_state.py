@@ -85,7 +85,7 @@ def test_duplicate_yaml_mapping_keys(team_files):
 
 
 def test_canonical_platform_and_another_team(team_files, platform):
-    assert len(platform.releases) == 5 and len(platform.epics) == 18
+    assert len(platform.releases) == 5 and len(platform.epics) == 21
     assert platform.active_gates == ["5.2 Testing (Dec 15)", "5.2 Release"]
     assert platform.pr_hygiene["max_snapshot_age_hours"] == 3
     assert platform.pr_overrides[("dashpay/platform", 6807)] == "5.2/pq-dashpay"

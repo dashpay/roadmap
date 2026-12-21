@@ -202,7 +202,7 @@ def test_complete_sync_writes_only_changed_summary_and_preserves_human_clears(pl
     snapshot = state.read_json("roadmap-state.json")
     assert snapshot["totals"] == {"open_prs": 1, "linked_prs": 1, "unmapped_prs": 0, "unknown_prs": 0}
     assert snapshot["pr_hygiene"]["available"] and snapshot["recommended_actions"][0]["kind"] == "merge_ready"
-    assert len(snapshot["gates"]) == 9 and len(snapshot["epics"]) == 18
+    assert len(snapshot["gates"]) == 9 and len(snapshot["epics"]) == 21
     owner = next(row for row in snapshot["owners"] if row["login"] == "QuantumExplorer")
     assert owner["owed_reviews_count"] == owner["active_prs"] == owner["late_prs_count"] == 0
     assert owner["slot_limit"] == 5 and owner["slot_capped"] is False and owner["hygiene_available"]
