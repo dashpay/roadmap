@@ -583,7 +583,7 @@ def test_digest_out_file_writes_the_digest_and_prints_only_its_size(platform, st
                                   "out_file": "latest-digest.md", "warnings_count": data["warnings_count"]}
     assert data["status"] in {"ok", "warning"} and type(data["warnings_count"]) is int
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
-    assert "**Meeting &amp; standup drift**" in text and "wallet slips" in text
+    assert "**Meeting & standup drift**" in text and "wallet slips" in text
     assert "[Roadmap Project](https://github.com/orgs/dashpay/projects/" in text
 
     code, data = bot_safe(capsys, [*base, "--format", "slack", "--out-file", "latest-digest.txt"])
@@ -669,12 +669,12 @@ def test_non_loopback_http_and_unsafe_llm_urls_are_rejected(url):
 # Live Stage 1 tuning
 
 
-def test_markdown_escapes_only_link_and_table_syntax():
+def test_markdown_escapes_delimiters_and_defuses_autolinks():
     escaped = plain("5.2 Testing (Dec 15) · dashpay/platform#3549 done! [x](https://evil.example) a|b c\\d",
-                    markdown=True)
-    assert escaped == ("5.2 Testing (Dec 15) · dashpay/platform#3549 done! \\[x\\](https://evil.example) "
+                    target="markdown")
+    assert escaped == ("5.2 Testing \\(Dec 15\\) · dashpay/platform#3549 done! \\[x\\]\\(https∶//evil․example\\) "
                        "a\\|b c\\\\d")
-    assert plain("**bold** <!here> & `code`", markdown=True) == "＊＊bold＊＊ &lt;!here&gt; &amp; ｀code｀"
+    assert plain("**bold** <!here> & `code`", target="markdown") == "＊＊bold＊＊ ‹!here› & ｀code｀"
 
 
 def test_markdown_digest_has_no_stray_backslashes(platform, state, monkeypatch):
@@ -682,8 +682,8 @@ def test_markdown_digest_has_no_stray_backslashes(platform, state, monkeypatch):
     text = render(snapshot, "markdown", drift=load_verified_drift(snapshot, state, None,
                                                                     source_fingerprint(None, None, SEARCH)))
     assert "[dashpay/platform#6807](https://github.com/dashpay/platform/pull/6807)" in text
-    assert "\\(" not in text and "\\#" not in text and "\\!" not in text
-    assert "evil.example\\|click" in text
+    assert "\\(" in text and "\\#" not in text and "\\!" not in text
+    assert "evil․example\\|click" in text
 
 
 def test_llm_timeout_defaults_to_180_seconds_and_accepts_an_override():

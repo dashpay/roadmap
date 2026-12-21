@@ -6,10 +6,18 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 from .bootstrap import bootstrap
 from .config import ConfigError, load_team
+from .decisions import (
+    MAX_RESPONSE_BYTES,
+    decode_json,
+    parse_anchors,
+    parse_decision,
+    trusted_origins,
+)
 from .dev_workflow import (
     COMMANDS,
     add_arguments,
@@ -19,13 +27,22 @@ from .dev_workflow import (
     show,
     validate_show_filters,
 )
-from .digest import render, summary
+from .digest import (
+    DigestModel,
+    render,
+    render_orca_card,
+    render_preview_html,
+    render_slack_blocks,
+    serialize_card,
+    summary,
+)
 from .drift import (
     DataOnlyLLM,
     DriftError,
     DriftFolderMismatchError,
     DriftSourceMismatchError,
     StaleDriftError,
+    active_transcripts,
     load_verified_drift,
     run_drift,
 )
@@ -41,19 +58,23 @@ from .drive_transcripts import (
     SourceMismatchError,
     TooLargeError,
     fetch_transcripts,
+    read_cursor,
 )
 from .github_client import GitHubClient, IncompleteReadError
-from .local_config import LocalConfigError, load_local
-from .pr_hygiene import hygiene_degradation_reasons
+from .local_config import SLACK_ORCA_SHAPE, LocalConfigError, checked_id, load_local
+from .pr_hygiene import hygiene_degradation_reasons, timestamp
 from .repo_guard import scan
-from .slack import SlackError, post_digest, slack_token
+from .slack import SlackError, post_digest, post_orca_slack, slack_token
 from .state_guard import StateGuard, UnsafeStatePathError, validate_file_id
-from .sync import StaleSyncWriteError, sync
+from .sync import StaleSyncWriteError, recompute_snapshot_for_preview, sync
 
 # Exit codes: 0 success, 1 failure (no new snapshot for sync), 2 unsafe state path or configuration,
 # 3 sync completed and wrote a snapshot but some GitHub or PR Hygiene data was incomplete.
 EXIT_PARTIAL = 3
-# `digest --out-file` writes only these text files, so it can never replace a state file.
+DEFAULT_STATE_DIR = "~/.dash-roadmap"
+PREVIEW_DECISIONS = "preview-decisions.json"
+RESERVED_STATE_FILES = {"roadmap-state.json", "drift-report.json", "drive-cursor.json", "local.yml",
+                        "bootstrap.lock", "drive-transcripts.lock", "sync.lock", PREVIEW_DECISIONS}
 OUT_FILE_SUFFIXES = (".md", ".txt")
 # Ordered most specific first; `--bot-safe` reports only these codes.
 ERROR_CODES = (
@@ -106,7 +127,7 @@ def parser(bot_safe=False):
     } | COMMANDS).items():
         sub = commands.add_parser(name, help=help_, allow_abbrev=False)
         sub.add_argument("--team", required=True)
-        sub.add_argument("--state-dir", default=os.environ.get("DASH_ROADMAP_STATE_DIR", "~/.dash-roadmap"))
+        sub.add_argument("--state-dir", default=None)
         sub.add_argument("--bot-safe", action="store_true",
                          help="Print only fixed status/error codes and integer counts; keep stderr empty")
         options[name] = sub
@@ -130,6 +151,12 @@ def parser(bot_safe=False):
     delivery.add_argument("--out-file", metavar="FILENAME",
                           help="Write the rendered digest to FILENAME (.md or .txt) in the team state directory "
                                "and print only its status and size")
+    delivery.add_argument("--post-orca-slack", action="store_true",
+                          help="Post a card and evidence thread to the configured Orca Slack target")
+    delivery.add_argument("--card-file", metavar="FILENAME", help="Write an Orca card JSON file")
+    options["digest"].add_argument("--evidence-file", metavar="FILENAME", help="Write the evidence thread Markdown")
+    options["digest"].add_argument("--preview-html", metavar="FILENAME", help="Write an offline HTML preview")
+    options["digest"].add_argument("--orca-target", help="Override the Orca Slack target for a human run")
     options["fetch-transcripts"].add_argument("--dry-run", action="store_true",
                                               help="Count files to fetch without downloading or moving the cursor")
     options["fetch-transcripts"].add_argument("--reset-cursor", action="store_true",
@@ -162,7 +189,8 @@ def output(result):
 
 def bot_safe_supported(args):
     if args.command == "digest":
-        return args.summary_only or args.post_slack or args.out_file is not None
+        return (args.preview_html is None and args.evidence_file is None
+                and (args.summary_only or args.post_slack or args.post_orca_slack or args.out_file is not None))
     if args.command == "sync":
         return not args.sync_project
     return args.command in {"fetch-transcripts", "drift"}
@@ -180,12 +208,145 @@ def sync_summary(result):
             "epics_overdue": result.get("epics_overdue", 0), "epics_changed": result.get("epics_changed", 0)}
 
 
-def out_file_name(value):
-    """A plain `.md` or `.txt` filename directly inside the team root; never a path or a hidden file."""
-    name = validate_file_id(value)
-    if name.startswith(".") or not name.lower().endswith(OUT_FILE_SUFFIXES):
-        raise UnsafeStatePathError("--out-file must be a plain .md or .txt filename")
-    return name
+def digest_artifacts(args, command):
+    posting = args.post_slack or args.post_orca_slack
+    if args.orca_target is not None and not args.post_orca_slack:
+        command.error("--orca-target requires --post-orca-slack")
+    if args.preview_html is not None:
+        if posting or args.summary_only:
+            command.error("--preview-html requires offline artifact mode")
+        if not args.state_dir:
+            raise UnsafeStatePathError("--preview-html requires an explicit isolated --state-dir")
+        live = Path(DEFAULT_STATE_DIR).expanduser().resolve()
+        preview = Path(args.state_dir).expanduser().resolve()
+        if Path(str(preview).casefold()).is_relative_to(Path(str(live).casefold())):
+            raise UnsafeStatePathError("--preview-html requires an isolated state root")
+    if args.evidence_file is not None and not any(
+            option is not None for option in (args.out_file, args.card_file, args.preview_html)):
+        command.error("--evidence-file requires --out-file, --card-file, or --preview-html")
+    if posting and args.format not in (None, "slack"):
+        command.error("Slack posting uses the Slack format")
+    if args.out_file is not None and args.format == "json":
+        command.error("--out-file writes the markdown or slack format")
+    artifacts = {}
+    seen = set(RESERVED_STATE_FILES)
+    for key, suffixes in (("out_file", OUT_FILE_SUFFIXES), ("card_file", (".json",)),
+                          ("evidence_file", OUT_FILE_SUFFIXES), ("preview_html", (".html",))):
+        name = getattr(args, key)
+        if name is None:
+            continue
+        validate_file_id(name)
+        if name.startswith(".") or not name.casefold().endswith(suffixes) or name.casefold() in seen:
+            raise UnsafeStatePathError("Invalid or conflicting digest artifact filename")
+        seen.add(name.casefold())
+        artifacts[key] = name
+    return artifacts
+
+
+def preview_snapshot(snapshot, config, state):
+    """Read an optional static Decisions fixture from the isolated state root."""
+    try:
+        raw = state.read_bytes(PREVIEW_DECISIONS, limit=MAX_RESPONSE_BYTES)
+    except FileNotFoundError:
+        if "board_freshness" in snapshot:
+            return snapshot
+        result = {"available": False, "anchors_available": False, "items": [],
+                  "error": "decisions_unconfigured" if config.decisions["enabled"] else "decisions_disabled"}
+    else:
+        origin = config.decisions["base_url"]
+        if origin not in trusted_origins(os.environ) or not config.decisions["enabled"]:
+            raise ConfigError("Preview decisions require an enabled, trusted Decisions origin")
+        fixture = decode_json(raw)
+        if (not isinstance(fixture, dict) or fixture.keys() != {"fetched_at", "items", "roadmap"}
+                or not isinstance(fixture["items"], list)):
+            raise ValueError("Invalid preview decisions fixture")
+        timestamp(fixture["fetched_at"])
+        items = {}
+        for view in fixture["items"]:
+            item = parse_decision(view, origin)
+            if item is not None:
+                if item["id"] in items:
+                    raise ValueError("Duplicate preview decision")
+                items[item["id"]] = item
+        for identifier, anchors in parse_anchors(fixture["roadmap"], items).items():
+            items[identifier]["anchors"] = sorted(anchors)
+        result = {"available": True, "anchors_available": True, "source": "preview_fixture",
+                  "fetched_at": fixture["fetched_at"], "base_url": origin, "error": None,
+                  "items": list(items.values())}
+    return recompute_snapshot_for_preview(snapshot, config, result)
+
+
+def digest_drift(args, snapshot, state, local):
+    if not args.include_drift:
+        return None, {}
+    if args.preview_html:
+        cursor = read_cursor(state, args.team)
+        folder = cursor["folder_id"] if cursor else None
+        fingerprint = cursor["source_fingerprint"] if cursor else None
+    else:
+        folder, fingerprint = local.drive_folder, local.source_fingerprint
+    drift = load_verified_drift(snapshot, state, folder, fingerprint)
+    return drift, active_transcripts(state, args.team, folder, fingerprint) if drift.findings else {}
+
+
+def run_digest(args, config, state, artifacts, command, emit):
+    snapshot = load_snapshot(state, args.team, config)
+    if args.preview_html:
+        snapshot = preview_snapshot(snapshot, config, state)
+    local = (load_local(state) if args.post_slack or args.post_orca_slack or (args.include_drift and not args.preview_html)
+             else None)
+    target = None
+    if args.post_orca_slack:
+        if args.bot_safe and args.orca_target is not None and args.orca_target != local.slack_orca_target:
+            command.error("--bot-safe requires the configured Orca Slack target")
+        target = checked_id(args.orca_target or local.slack_orca_target, SLACK_ORCA_SHAPE,
+                            "slack.orca_target", "local configuration")
+    drift, active_files = digest_drift(args, snapshot, state, local)
+    counts = summary(snapshot, drift)
+    if args.summary_only:
+        emit(counts)
+        return 0
+
+    model = DigestModel(snapshot, config, drift, active_files)
+    if args.post_slack:
+        payload, evidence = render_slack_blocks(model)
+        result = post_digest(payload, local.require_slack_channel(), slack_token(), evidence.chunks)
+        emit(result)
+        return int(not result["ok"])
+
+    contents = {}
+    if args.post_orca_slack or args.card_file or args.evidence_file or args.preview_html:
+        card, packed = render_orca_card(model)
+        evidence = packed.chunks[0] if packed.chunks else ""
+        if args.post_orca_slack:
+            result = post_orca_slack(state, target, card, evidence)
+            status = counts["status"] if result["ok"] else "partial" if result["main_posted"] else "failed"
+            emit({"team": config.team, "status": status, "warnings_count": counts["warnings_count"], **result})
+            return int(not result["ok"])
+        contents = {"card_file": serialize_card(card), "evidence_file": evidence}
+        if args.preview_html:
+            contents["preview_html"] = render_preview_html(card, evidence)
+    if args.out_file or not artifacts:
+        format_ = args.format or ("markdown" if args.out_file is not None else "slack")
+        text = render(snapshot, format_, dashboard_url=config.pr_hygiene["dashboard_url"], drift=drift)
+        if not artifacts:
+            output(text)
+            return 0
+        contents["out_file"] = text + "\n"
+        if len(artifacts) == 1:
+            emit_fields = {"out_file": args.out_file, "chars": len(text)}
+        else:
+            emit_fields = artifacts
+    else:
+        emit_fields = artifacts
+
+    for name in artifacts.values():
+        with suppress(FileNotFoundError), state.open_regular(name):
+            pass
+    for key, name in artifacts.items():
+        state.write_text(name, contents[key])
+    emit({"team": config.team, "status": counts["status"], "warnings_count": counts["warnings_count"], **emit_fields})
+    return 0
 
 
 def main(argv=None):
@@ -227,7 +388,8 @@ def main(argv=None):
                 print("CLEAN")
             return int(bool(problems))
 
-        state = StateGuard(args.state_dir, args.team)
+        artifacts = digest_artifacts(args, command) if args.command == "digest" else {}
+        state = StateGuard(args.state_dir or os.environ.get("DASH_ROADMAP_STATE_DIR", DEFAULT_STATE_DIR), args.team)
         state.validate()
         # The developer skill invokes this CLI with uv --project from another repository.
         source_root = Path(__file__).resolve().parents[2]
@@ -284,32 +446,7 @@ def main(argv=None):
                     "dry_run": result["dry_run"], "written": result["written"],
                     "findings": result["findings"], "rejected_findings": rejected})
         else:
-            format_ = args.format or ("markdown" if args.out_file is not None else "slack")
-            if args.post_slack and format_ != "slack":
-                command.error("--post-slack sends the Slack format")
-            if args.out_file is not None and format_ == "json":
-                command.error("--out-file writes the markdown or slack format")
-            out_file = out_file_name(args.out_file) if args.out_file is not None else None
-            snapshot = load_snapshot(state, args.team, config)
-            local = load_local(state) if args.include_drift or args.post_slack else None
-            drift = (load_verified_drift(snapshot, state, local.drive_folder, local.source_fingerprint)
-                     if args.include_drift else None)
-            dashboard = config.pr_hygiene["dashboard_url"]
-            if args.summary_only:
-                emit(summary(snapshot, drift))
-            elif args.post_slack:
-                channel = local.require_slack_channel()
-                payload = render(snapshot, "json", dashboard_url=dashboard, drift=drift)
-                emit(post_digest(payload, channel, slack_token()))
-            elif out_file is not None:
-                text = render(snapshot, format_, dashboard_url=dashboard, drift=drift)
-                counts = summary(snapshot, drift)
-                state.write_text(out_file, text + "\n")
-                # The digest quotes untrusted titles and drift prose, so only its size is reported.
-                emit({"team": counts["team"], "status": counts["status"], "chars": len(text),
-                      "out_file": out_file, "warnings_count": counts["warnings_count"]})
-            else:
-                output(render(snapshot, format_, dashboard_url=dashboard, drift=drift))
+            return run_digest(args, config, state, artifacts, command, emit)
         return 0
     except (UnsafeStatePathError, ConfigError) as exc:
         return fail(exc, 2)
