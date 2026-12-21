@@ -122,6 +122,9 @@ def test_native_parent_matches_the_approved_structure(platform, state):
     ]
     assert blocks[1]["text"]["text"].count("<https://") == 1
     assert "Confirm QA’s approval" in blocks[1]["text"]["text"]
+    assert "Confirm QA’s approval" in parent["text"] and "Release risk" in parent["text"]
+    assert "*" not in parent["text"] and "<https://" not in parent["text"]
+    assert parent["text"].endswith("https://github.com/orgs/dashpay/projects/3")
     assert "Register status unavailable" in flatten_text(blocks[4])
     assert "Testing &amp; QA." in flatten_text(blocks[6])
     assert ("https://docs.google.com/document/d/" + "synthetic_doc_with_underscores") in flatten_text(replies)
@@ -138,11 +141,82 @@ def test_healthy_decisions_get_a_lead_and_a_counted_disclosure(platform, state):
     assert "|D-1>" in flatten_text(parent["blocks"][4])
     assert "/issues/44|" in flatten_text(parent["blocks"][4])
     assert parent["blocks"][5]["title"]["text"] == "2 more blocking decisions"
+    model.snapshot["decisions"]["items"].pop()
+    parent, _ = digest.render_slack_blocks(model)
+    assert parent["blocks"][5]["title"]["text"] == "1 more blocking decision"
+    model.snapshot["active_release_pr_classification_complete"] = True
     for complete in (True, False):
         model.snapshot["decisions"].update(items=[], anchors_available=complete)
         parent, _ = digest.render_slack_blocks(model)
         label = "0 verified blockers" if complete else "Register status unavailable"
         assert label in flatten_text(parent["blocks"][4])
+
+
+@pytest.mark.parametrize("complete", [False, None], ids=["incomplete", "missing"])
+def test_empty_blockers_require_complete_pr_classification(platform, state, complete):
+    model = sample_model(platform, state)
+    model.snapshot["decisions"] = {"available": True, "anchors_available": True, "error": None, "items": []}
+    if complete is None:
+        model.snapshot.pop("active_release_pr_classification_complete", None)
+    else:
+        model.snapshot["active_release_pr_classification_complete"] = complete
+    parent, _ = digest.render_slack_blocks(model)
+    assert "Register status unavailable" in flatten_text(parent["blocks"][4])
+    assert "0 verified blockers" not in parent["text"]
+
+
+def test_native_slack_offline_artifact_includes_verified_decisions(platform, state):
+    model = sample_model(platform, state)
+    state.write_json("roadmap-state.json", model.snapshot)
+    state.write_json("preview-decisions.json", {
+        "fetched_at": "2026-12-15T13:00:00Z",
+        "items": [{"level": "high", "decision": {
+            "id": "D-1", "visibility": "team", "status": {"state": "needsYou"}, "question": "Set a limit?",
+        }}],
+        "roadmap": {"categories": [], "uncategorized": [{
+            "epic": {"anchor": {"repo": "dashpay/platform", "number": 44}},
+            "inTheWay": {"decisions": ["D-1"]},
+        }]},
+    })
+    root = str(state.team_root.parent.parent)
+    assert cli.main(["digest", "--team", "platform", "--state-dir", root,
+                     "--slack-blocks-file", "latest-slack-blocks.json"]) == 0
+    parent = state.read_json("latest-slack-blocks.json")["parent"]
+    decisions = flatten_text(parent["blocks"][4])
+    assert "|D-1>" in decisions and "/issues/44|" in decisions and "Set a limit?" in decisions
+
+
+@pytest.mark.parametrize(("problem", "warning"), [
+    ("stale", "drift report is stale for this roadmap snapshot"),
+    ("rejected", "1 drift findings were rejected during analysis"),
+])
+def test_native_slack_offline_artifact_reports_drift_warnings(platform, state, problem, warning):
+    drift_fixture(platform, state)
+    report = state.read_json("drift-report.json")
+    if problem == "stale":
+        report["snapshot_generated_at"] = "2026-12-01T12:00:00Z"
+    else:
+        report["rejected_findings"] = [{}]
+    state.write_json("drift-report.json", report)
+    root = str(state.team_root.parent.parent)
+    assert cli.main(["digest", "--team", "platform", "--state-dir", root, "--include-drift",
+                     "--slack-blocks-file", "latest-slack-blocks.json"]) == 0
+    bundle = state.read_json("latest-slack-blocks.json")
+    parent = bundle["parent"]
+    assert len(parent["blocks"]) == 11
+    assert "Board freshness" in flatten_text(parent["blocks"][8])
+    assert warning in flatten_text(parent["blocks"][8]) and warning in parent["text"]
+    assert bool(bundle["replies"]) == (problem == "rejected")
+
+
+def test_native_evidence_clamps_negative_pr_age(platform, state):
+    model = sample_model(platform, state)
+    finding = model.drift[0][0] | {"citations": [
+        {"type": "snapshot", "pr_key": "dashpay/platform#42", "stage": "review", "age_hours": -1},
+    ]}
+    model.drift = ([finding], [], 0)
+    _, replies = digest.render_slack_blocks(model)
+    assert "review · 0h" in flatten_text(replies)
 
 
 def test_evidence_splits_at_finding_boundaries_with_intact_proofs(platform, state):

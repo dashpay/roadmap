@@ -223,8 +223,10 @@ text or traceback ever reaches the bot.
 `drift_rejected_count`, and `warnings_count`. PR totals come from the `totals` that
 `sync` records over all open PRs; older snapshots without them report
 `tracked_open_prs` instead of `open_prs`. `--post-slack` sends the escaped digest
-straight from the CLI to Slack (`parse: "none"`, no link names, no unfurls) and prints
-only `ok`, `channel_redacted`, `ts`, and `chars`.
+straight from the CLI to Slack (`parse: "none"`, no link names, no unfurls). Once Slack
+accepts the parent, stdout includes `ok`, `channel_redacted`, `ts`, `chars`,
+`main_posted`, `evidence_attempted`, `evidence_posted`, and `evidence_chunks_posted`.
+A reply failure also sets `error_code` to `slack_reply_failed`.
 
 Full digest text and drift details are for humans: read them in Slack, or run
 `digest --include-drift` (optionally `--format markdown`) and

@@ -1057,16 +1057,19 @@ def linked_epic(epic, repo, *, numbered=False):
 
 def native_blockers(model, epics):
     state, config = model.snapshot, model.config
-    register = state.get("decisions", {})
-    healthy = (register.get("available") is True and register.get("anchors_available") is True
-               and not register.get("error") and state.get("active_release_pr_classification_complete") is not False)
+    register = state.get("decisions") or {}
+    register_healthy = (register.get("available") is True and register.get("anchors_available") is True
+                        and not register.get("error"))
     origin = config.decisions.get("base_url", DECISIONS_ORIGIN)
-    if not healthy or origin not in trusted_origins(os.environ):
-        return slack_context("Blocking decisions · Register status unavailable"), [], None
+    unavailable = "Blocking decisions · Register status unavailable"
+    if not register_healthy or origin not in trusted_origins(os.environ):
+        return slack_context(unavailable), [], None
     blockers = [item for item in register.get("items", ()) if item.get("blocks_active_gate") is True
                 and DECISION_ID.fullmatch(item["id"])]
     if not blockers:
-        return slack_context("Blocking decisions · 0 verified blockers"), [], None
+        label = ("Blocking decisions · 0 verified blockers"
+                 if state.get("active_release_pr_classification_complete") is True else unavailable)
+        return slack_context(label), [], None
     rows, links = [], []
     for item in sorted(blockers, key=DECISION_SORT_KEY):
         link = decision_link(origin, item["id"])
@@ -1134,8 +1137,8 @@ def native_finding(finding, model, epics):
                 raise ValueError("Invalid verified PR reference")
             age = citation["age_hours"]
             line = f"{link.render('slack')} · {plain(citation['stage'] or 'unknown')}"
-            if age is not None:
-                line += f" · {count(age)}h"
+            if type(age) is int:
+                line += f" · {max(0, age)}h"
         if len("\n".join([*lines, line])) > MAX_SECTION_CHARS:
             flush()
         lines.append(line)
@@ -1247,6 +1250,7 @@ def render_slack_blocks(model):
     overdue_names = {gate["name"] for gate in overdue_gates}
     overdue = [epic for epic in active if epic["gate"] in overdue_names]
     findings = model.drift[0] if model.drift else ()
+    drift_warnings = model.drift[1] if model.drift else ()
     focus = focus_gate = None
     for gate in [*overdue_gates, *(gate for gate in gates if gate not in overdue_gates)]:
         if gate["epics_done"] >= gate["epics_total"]:
@@ -1270,10 +1274,10 @@ def render_slack_blocks(model):
     risks = [epic for epic in active if epic.get("derived_health") in {"At Risk", "Blocked"}
              or epic.get("health") in {"At Risk", "Blocked"}]
     risk = min(risks, key=lambda epic: (epic["gate"] not in undated, epic["gate"] in overdue_names), default=None)
-    risk_text = ("*Release risk* · " + (
+    risk_text = (
         f"{linked_epic(risk, repo)} · {plain(risk['status'] or 'Status unset')}. "
         f"{next_for(risk, 'Confirm the release decision and owner.')}" if risk else
-        "Review current release dependencies on the roadmap."))
+        "Review current release dependencies on the roadmap.")
     decisions, more_decisions, followup = native_blockers(model, epics)
     next_action = next_gate_action(focus, focus_gate, actions, {epic["key"] for epic in active}, project, followup)
 
@@ -1303,14 +1307,20 @@ def render_slack_blocks(model):
         divergence = ""
     if hygiene_degradation_reasons(state):
         divergence += "PR Hygiene incomplete. "
+    drift_warning = ""
+    if drift_warnings:
+        warning = "Drift warning: " + " · ".join(drift_warnings) + "."
+        drift_warning = f"{native_prose(warning, 400)} "
+        divergence += drift_warning
     coverage = f"{len(linked)} of {len(linked) + len(unmapped)} in-scope PRs linked; {pending} await PR Hygiene."
     team = plain(config.display_name)
     table = gate_table(state, config, gates)
     blocks = [slack_section(f"*{team} roadmap · {plain(release)}*"),
               slack_section(f"*Best next action*\n{next_action}"), table,
-              slack_section(risk_text), decisions]
+              slack_section(f"*Release risk* · {risk_text}"), decisions]
     if more_decisions:
-        blocks.append(slack_disclosure(f"{len(more_decisions)} more blocking decisions", more_decisions[:10], ""))
+        title = f"{len(more_decisions)} more blocking decision{'s' if len(more_decisions) != 1 else ''}"
+        blocks.append(slack_disclosure(title, more_decisions[:10], ""))
     testing = (len(overdue_gates) == 1 and "testing" in gate_name(overdue_gates[0], release).casefold())
     overdue_title = f"{len(overdue)} overdue{' testing' if testing else ''} epic{'s' if len(overdue) != 1 else ''}"
     later_title = f"{len(later)} at-risk epic{'s' if len(later) != 1 else ''} beyond {release}"
@@ -1331,7 +1341,8 @@ def render_slack_blocks(model):
                              for label, progress, target in table["rows"][1:])
     day = date_label(state["generated_at"][:10])
     fallback = (f"{team} roadmap · {day} · {plain(release)}. {next_action} {html.escape(gate_summary, quote=False)}. "
-                f"{risk_text} {decisions['elements'][0]['text']}. {coverage} {project.url}")
+                f"Release risk · {risk_text} {decisions['elements'][0]['text']}. {drift_warning}{coverage} {project.url}")
+    fallback = re.sub(r"<https://[^<>|]+\|([^<>]+)>", r"\1", fallback)
     parent = native_message(fallback, blocks)
     validate_message(parent, parent=True)
     return parent, replies
