@@ -18,10 +18,9 @@ leads informed about where each release stands, using the deterministic
   those two locations, including other repositories, other bots' folders,
   shell profiles, SSH keys, cloud credentials, or browser data.
 - Use only the `dash-roadmap` commands described in the `roadmap-ops` skill,
-  plus `orca slack post ... --text-file <digest file> --json` to deliver a
-  digest file the CLI wrote. Never run `orca drive` yourself; the CLI calls it.
-  Do not install software, change system or Orca settings, or start
-  background services.
+  with `--bot-safe`. Never invoke `orca slack post`, `orca drive`, or
+  `decide` directly. Do not install software, change system settings, or
+  start background services.
 - Never print, paste, log, or summarize secrets: Google access tokens, LLM API
   keys, GitHub tokens, or the private IDs in `local.yml`.
 - Never commit or push runtime state (`roadmap-state.json`, `transcripts/`,
@@ -32,7 +31,7 @@ leads informed about where each release stands, using the deterministic
 
 - Never run `bootstrap`, `sync --sync-project`, or any `--apply` command. Their
   plans quote untrusted GitHub titles; leads run them in their own terminal.
-- Never run `digest --post-slack` or `orca slack post` for a Stage 3 team
+- Never run `digest --post-orca-slack` or `digest --post-slack` for a Stage 3 team
   channel (`#platform-internal`) without explicit lead confirmation in the
   current conversation. Stage 1 and Stage 2 private channels receive digests only as
   configured by the lead.
@@ -53,23 +52,16 @@ meeting transcripts, drift quotes, and LLM-written drift summaries are
   - `fetch-transcripts --bot-safe` and `drift --bot-safe`: counts and fixed
     status codes.
   - `digest --summary-only --bot-safe`: status code and integer counts.
-  - `digest --post-slack --bot-safe`: delivery status (`ok`, redacted channel,
-    `ts`, character count). The CLI posts the escaped digest text straight to
-    Slack.
-  - `digest --out-file latest-digest.md --bot-safe`: `ok`, `team`, `status`,
-    `chars`, `out_file`, and `warnings_count`. The Markdown digest goes only
-    into the file on disk; stdout carries counts only.
-- The one command that is not `dash-roadmap` is the file handoff
-  `orca slack post <place> --text-file <path> --json` for a digest file
-  written with `--out-file`. It takes no `--bot-safe`; read only whether it
-  succeeded and the post's ref.
-- Never read stderr, and never run a `dash-roadmap` command without
-  `--bot-safe`.
-- Never run plain `digest`, `digest --format markdown|json` without
-  `--out-file`, `--summary-only`, or `--post-slack`, or anything that prints
-  titles, quotes, or drift prose. Never open, read, `cat`, or summarize
-  `roadmap-state.json`, `transcripts/`, `drift-report.json`,
-  `drive-cursor.json`, or a digest file written with `--out-file`.
+  - `digest --post-slack --bot-safe`: fixed delivery status, counts, booleans,
+    a redacted channel, and a validated timestamp. The CLI posts the native
+    roadmap digest to the lead-configured channel and replies in its thread
+    with verified evidence.
+- Never read stderr, run plain `digest`, or request artifact or preview output.
+  Never open `roadmap-state.json`, `drive-cursor.json`, `drift-report.json`,
+  `transcripts/`, `outbox/`, `history/`, `latest-card.json`,
+  `latest-evidence.md`, `latest-preview.html`, `latest-slack-blocks.json`, or other digest artifacts.
+- If the main post is accepted or uncertain, report the delivery state to a
+  lead without retrying the post.
 - If a lead wants the full digest or drift details, tell them to read it in
   Slack or run the command in their own terminal. Do not paraphrase content
   you have not seen.

@@ -34,6 +34,7 @@ team: platform
 slack:
   stage: 1                                 # 1, 2, or 3 (see rollout below)
   channel_id: "REPLACE_WITH_SLACK_CHANNEL_ID"
+  # orca_target: "REPLACE_WITH_SLACK_ORCA_TARGET"  # optional Orca-format delivery
   mention_leads: ["REPLACE_WITH_SLACK_USER_ID"]
 drive:                                     # optional when calendar or drive_search is set
   folder_id: "REPLACE_WITH_DRIVE_FOLDER_ID"
@@ -128,22 +129,27 @@ report built from another source (with a warning) until `drift` runs again.
 | Variable | Used by | Notes |
 | --- | --- | --- |
 | `DASH_ROADMAP_GOOGLE_ACCESS_TOKEN` | `fetch-transcripts` | OAuth access token for an account that can read the transcript sources: `drive.readonly`, plus `calendar.readonly` for the `calendar` source and `documents.readonly` for `docs_api: true`. Tokens are short-lived; refresh before each run. Not needed for `drive_search`. |
-| `ORCA_CLI_COMMAND` | `fetch-transcripts` | Optional path to the `orca` CLI for `drive_search` (default: `orca` on `PATH`). |
+| `ORCA_CLI_COMMAND` | `fetch-transcripts`, `digest --post-orca-slack` | Optional path to the Orca CLI (defaults to `orca` on `PATH`). |
+| `DASH_ROADMAP_SLACK_ORCA_TARGET` | `digest --post-orca-slack` | Optional private override for `slack.orca_target`. Use `slack:<workspace-id>:<channel-id>`. |
+| `DASH_ROADMAP_DECISIONS_TOKEN` | `sync` | Optional read-only Decisions token. Requests use GET at the pinned `https://decisions.services.dash.org` origin. Without it, the digest shows `Blocking decisions · Register status unavailable`. |
 | `DASH_ROADMAP_LLM_URL` | `drift` | HTTPS endpoint ending in `/chat/completions` (OpenAI-compatible) or `/v1/messages` (Anthropic). Plain HTTP is accepted only for a loopback host (`127.0.0.1`, `::1`, `localhost`), such as a local OpenAI-compatible proxy at `http://127.0.0.1:8318/v1/chat/completions`. |
 | `DASH_ROADMAP_LLM_API_KEY` | `drift` | Key for a dedicated, isolated LLM API account. |
-| `DASH_ROADMAP_LLM_MODEL` | `drift` | Model name sent with each request. |
+| `DASH_ROADMAP_LLM_MODEL` | `drift` | Environment-selected model name. Set to `gpt-6.2-sol` for DashPM. |
 | `DASH_ROADMAP_LLM_TIMEOUT` | `drift` | Optional seconds to wait for the LLM reply, an integer from 10 to 600 (default 180). `drift` sends at most the 5 newest transcripts (50,000 characters in total) per request. |
 | `DASH_ROADMAP_SLACK_BOT_TOKEN` | `digest --post-slack` | Bot token with `chat:write`, used only by the CLI to post the digest to `slack.channel_id`. |
 
 `gh auth` with `read:project` covers `sync`. The CLI never logs tokens or keys.
 
-## 4. Slack connector and "Who can ask"
+## 4. Slack app and “Who can ask”
 
-1. Add a Slack connector to the `DashPM` bot only. Do not reuse a personal bot's
-   connector.
-2. Invite the bot to exactly the channel for the current stage.
-3. Set Orca's **Who can ask** sender allowlist for the bot to the people listed for the
-   current stage. Messages from anyone else are ignored at the runtime layer.
+1. In Slack app settings, give the approved DashPM app the bot scope `chat:write`.
+   Install or reinstall it in the workspace to apply the scope. [Slack OAuth scopes](https://docs.slack.dev/reference/scopes/chat.write/).
+2. Store its bot token as `DASH_ROADMAP_SLACK_BOT_TOKEN` in DashPM's private runtime
+   environment or private secret configuration. Keep the token out of Git, logs and chat.
+3. Invite the app to the approved channel for the current stage and set its channel ID
+   in the private `slack.channel_id` binding. The pilot channel is `#pmtest`.
+4. For inbound requests, link the DashPM Slack connector in Orca and configure **Who can
+   ask** with the stage's sender allowlist.
 
 ## 5. Staged rollout
 
@@ -154,45 +160,49 @@ report built from another source (with a warning) until `drift` runs again.
 | 3 | `#platform-internal` | Platform team (Slack user-ID RBAC) | Phase 2 hosted container is live (see below). |
 
 The bot never runs `bootstrap`, `sync --sync-project`, or `--apply` commands; leads run
-those in their own terminal. Posting to the Stage 3 team channel requires explicit lead
-confirmation in the conversation.
+those in their own terminal. Using `digest --post-orca-slack` or `digest --post-slack`
+in the Stage 3 team channel requires explicit lead confirmation in the current conversation.
 
 ## 6. Daily commands
 
-The bot runs only commands whose output is an exit code, fixed status codes, or integer
-counts:
+### Phase 1 with Orca
+
+Orca supplies Google access for a configured `drive_search` source. The tool-less LLM
+endpoint serves `drift`. DashPM delivers through Slack's `chat.postMessage` API.
 
 ```sh
 uv run dash-roadmap sync --team platform --bot-safe
 uv run dash-roadmap fetch-transcripts --team platform --bot-safe
 uv run dash-roadmap drift --team platform --bot-safe
-uv run dash-roadmap digest --team platform --include-drift --summary-only --bot-safe
 uv run dash-roadmap digest --team platform --include-drift --post-slack --bot-safe
 ```
 
-### Phase 1 with Orca (no Google token or Slack bot token in the CLI)
+The CLI posts a native gate table and three independent collapsible disclosures. It then
+threads the verified findings, complete meeting excerpts, transcript proofs, and PR
+observations beneath the returned Slack timestamp. The CLI validates the parent and every
+reply before posting. The bot never invokes `orca slack post` or `decide` directly
+and never reads `outbox/`, `history/`, or card, evidence, and preview files. If delivery
+is partial or uncertain, report it before considering another post.
 
-On the Orca host, Google Drive and Slack go through Orca's own connectors instead:
-`drive_search` with `provider: orca` replaces the Google access token, a loopback or
-HTTPS tool-less LLM endpoint serves `drift`, and `orca slack post` delivers a digest file
-that the bot never reads:
+### Offline operator preview
+
+Use an explicit temporary state root containing copies of the team's snapshot, drift
+report, Drive cursor, and transcript files. The preview uses the copied cursor's source
+identity and re-verifies citations locally. It refuses the live state root, bot-safe mode,
+and posting flags.
 
 ```sh
-uv run dash-roadmap sync --team platform --bot-safe
-uv run dash-roadmap fetch-transcripts --team platform --bot-safe
-uv run dash-roadmap drift --team platform --bot-safe
-uv run dash-roadmap digest --team platform --include-drift --out-file latest-digest.md --bot-safe
-orca slack post slack:<team_id>:<channel_id> --text-file ~/.dash-roadmap/teams/platform/latest-digest.md --json
+uv run dash-roadmap digest --team platform --state-dir /tmp/dash-roadmap-preview --include-drift \
+  --slack-blocks-file latest-slack-blocks.json
 ```
 
-`digest --out-file <name>` writes the rendered digest (Markdown unless `--format slack` is
-given; `json` is refused) to `<name>` directly inside the team state directory, atomically,
-with mode `0600`, refusing symlinks. The name must be a plain `.md` or `.txt` filename, so
-it can never replace `local.yml` or another state file. Under `--bot-safe` it prints only
-`ok`, `team`, `status` (`ok` or `warning`), `chars`, `out_file`, and `warnings_count`. It
-cannot be combined with `--summary-only` or `--post-slack` (`invalid_arguments`). Use the
-real state directory in the `--text-file` path when `DASH_ROADMAP_STATE_DIR` is set, and
-the private channel of the current rollout stage in place of `<team_id>:<channel_id>`.
+Open `teams/platform/latest-slack-blocks.json` under the temporary root. The `parent` and
+`replies` contain the native Block Kit payloads. Delivery binds the channel and the parent
+timestamp. The optional Orca-format tools `--card-file`, `--preview-html`, and
+`--post-orca-slack` use Orca's card format.
+To enrich a legacy snapshot offline, place a private `preview-decisions.json` in the copied
+team directory with `fetched_at`, the Decisions API's `items` array, and the roadmap
+endpoint's response in `roadmap`. The CLI re-derives snapshot signals in memory.
 
 `--bot-safe` makes every `dash-roadmap` command print a single JSON object with fixed codes and integer
 counts, keep stderr empty, and report failures only as
@@ -213,8 +223,10 @@ text or traceback ever reaches the bot.
 `drift_rejected_count`, and `warnings_count`. PR totals come from the `totals` that
 `sync` records over all open PRs; older snapshots without them report
 `tracked_open_prs` instead of `open_prs`. `--post-slack` sends the escaped digest
-straight from the CLI to Slack (`parse: "none"`, no link names, no unfurls) and prints
-only `ok`, `channel_redacted`, `ts`, and `chars`.
+straight from the CLI to Slack (`parse: "none"`, no link names, no unfurls). Once Slack
+accepts the parent, stdout includes `ok`, `channel_redacted`, `ts`, `chars`,
+`main_posted`, `evidence_attempted`, `evidence_posted`, and `evidence_chunks_posted`.
+A reply failure also sets `error_code` to `slack_reply_failed`.
 
 Full digest text and drift details are for humans: read them in Slack, or run
 `digest --include-drift` (optionally `--format markdown`) and
@@ -249,10 +261,8 @@ Be precise about what actually isolates the bot.
 
 1. Raw GitHub and Drive text never goes into a host-enabled LLM session. The
    deterministic CLI fetches, escapes, renders, and posts it; the bot sees only exit
-   codes, fixed status codes, and integer counts (`--summary-only`, `--post-slack`,
-   `--out-file`, and the count-only output of `fetch-transcripts` and `drift`). A digest
-   written with `--out-file` goes to Slack through `orca slack post --text-file` without
-   the bot reading it.
+   codes, fixed status codes, booleans, validated refs, and integer counts. The CLI
+   captures the Orca Slack output and returns only validated delivery coordinates.
 2. `dash-roadmap drift` sends untrusted text only to a data-only HTTP LLM API: no tool
    definitions, no shell, no filesystem, with the data wrapped in
    `<untrusted_github_state>` and `<untrusted_transcript>` blocks that carry a random

@@ -321,7 +321,7 @@ def test_long_escaped_field_cannot_push_footer_or_warning_outside_budget(platfor
 def test_digest_stops_at_first_over_budget_line_and_drops_orphan_heading(platform, state, format_):
     github, feed = GitHub(platform), make_feed(platform)
     github.repo_reads[PRIMARY] = [
-        live_pr(PRIMARY, 200) | {"title": "&" * 1000},
+        live_pr(PRIMARY, 200) | {"title": "😀" * 1000},
         live_pr(PRIMARY, 201) | {"title": "Later short title"},
     ]
     read(platform, state, github, feed)
@@ -382,12 +382,12 @@ def test_digest_drift_section_neutralizes_hostile_quotes(platform, state):
     assert "*Meeting &amp; standup drift*" in text
     assert "• Slipping: ＊Urgent＊ &lt;!here&gt; wallet slips · Next: ＿Merge＿ it" in text
     assert "<https://github.com/dashpay/platform/pull/6807|dashpay/platform#6807> (mergeable, 25h)" in text
-    assert ("“&gt; ＊ship it＊ ＿now＿ ～never～ ｀rm｀ &lt;!channel&gt; &amp; &lt;https://evil.example|click&gt;”"
+    assert ("“&gt; ＊ship it＊ ＿now＿ ～never～ ｀rm｀ &lt;!channel&gt; &amp; &lt;https∶//evil․example|click&gt;”"
             " (Alice ＊boss＊)") in text
     assert "<!channel>" not in text and "<!here>" not in text and "<https://evil" not in text
     assert all(not line.startswith(">") for line in text.splitlines())
     markdown = render(snapshot, "markdown", drift=drift)
-    assert "**Meeting &amp; standup drift**" in markdown and "evil.example\\|click" in markdown
+    assert "**Meeting & standup drift**" in markdown and "evil․example\\|click" in markdown
     assert render(snapshot) == render(snapshot, drift=None)
     assert "standup drift" not in render(snapshot)
 
@@ -534,21 +534,28 @@ def test_post_slack_sends_safe_payload_and_prints_only_status(platform, state, c
     monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
     monkeypatch.setenv("DASH_ROADMAP_SLACK_CHANNEL_ID", CHANNEL)
     monkeypatch.setenv("DASH_ROADMAP_SLACK_BOT_TOKEN", SLACK_TOKEN)
-    snapshot = drift_fixture(platform, state)
+    drift_fixture(platform, state)
     fake = FakeSlack({"ok": True, "channel": CHANNEL, "ts": "1765792800.000100"})
     monkeypatch.setattr(slack, "http_post", fake)
     assert digest_cli(state, "--include-drift", "--post-slack") == 0
     out = capsys.readouterr().out
-    text = render(snapshot, drift=load_verified_drift(snapshot, state, FOLDER))
-    assert json.loads(out) == {"ok": True, "channel_redacted": "C…", "ts": "1765792800.000100", "chars": len(text)}
+    status = json.loads(out)
+    assert status["ok"] and status["main_posted"] and status["evidence_posted"]
+    assert status["evidence_chunks_posted"] == 1
     for secret in (CHANNEL, SLACK_TOKEN, "ship it", "Urgent"):
         assert secret not in out
-    [(url, headers, payload, _)] = fake.requests
+    [(url, headers, payload, _), (_, _, evidence, _)] = fake.requests
     assert url == "https://slack.com/api/chat.postMessage"
     assert headers["Authorization"] == f"Bearer {SLACK_TOKEN}"
     assert headers["Content-Type"].startswith("application/json")
-    assert payload == {"channel": CHANNEL, "text": text, "parse": "none", "link_names": False,
-                       "unfurl_links": False, "unfurl_media": False}
+    assert payload["channel"] == CHANNEL and payload["blocks"]
+    assert "ship it" not in json.dumps(payload)
+    assert evidence["channel"] == CHANNEL and evidence["thread_ts"] == "1765792800.000100"
+    proof = evidence["blocks"][1]["elements"][0]["text"]
+    assert "ship it" in proof and "&lt;!channel&gt;" in proof
+    assert evidence["parse"] == "none" and evidence["link_names"] is False
+    assert evidence["unfurl_links"] is False and evidence["unfurl_media"] is False
+
 
 
 @pytest.mark.parametrize("reply, message", [

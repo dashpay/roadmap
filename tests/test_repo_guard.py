@@ -259,3 +259,16 @@ def test_this_repository_is_clean():
         file = root / path
         if path and file.is_file() and not file.is_symlink():
             assert list(content_violations(path, file.read_bytes())) == [], path
+
+
+@pytest.mark.parametrize("name", [
+    "outbox/card-example.json", "nested/latest-card.json", "latest-evidence.md",
+    "latest-slack-blocks.json", "digest.slack-blocks.json",
+    "LATEST-PREVIEW.HTML", "operator.card.json", "operator.preview.html", "preview-decisions.json",
+])
+def test_card_thread_and_preview_artifacts_are_forbidden(repo, name):
+    path = repo / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("artifact")
+    git("add", "--", name)
+    assert [file for file, _ in scan("staged")] == [name]
