@@ -387,7 +387,7 @@ def test_cli_prints_only_counts_and_fixed_codes(state, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert hostile not in out and TOKEN not in out
     assert json.loads(out) == {"team": "platform", "status": "ok", "dry_run": False, "listed": 2,
-                               "already_processed": 0, "fetched": 1, "would_fetch": 0, "skipped": 1,
+                               "already_processed": 0, "fetched": 1, "would_fetch": 0, "skipped": 1, "skipped_stubs": 0,
                                "last_modified_time": T1}
     drive.files.append(drive_file("three", T2, name=hostile))
     assert cli.main(["fetch-transcripts", "--team", "platform", "--state-dir", root, "--dry-run"]) == 0

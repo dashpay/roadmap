@@ -30,6 +30,7 @@ from .drift import (
     run_drift,
 )
 from .drive_transcripts import (
+    STUB_REASON,
     CalendarError,
     DriveClient,
     DriveError,
@@ -43,10 +44,11 @@ from .drive_transcripts import (
 )
 from .github_client import GitHubClient, IncompleteReadError
 from .local_config import LocalConfigError, load_local
+from .pr_hygiene import hygiene_degradation_reasons
 from .repo_guard import scan
 from .slack import SlackError, post_digest, slack_token
 from .state_guard import StateGuard, UnsafeStatePathError, validate_file_id
-from .sync import sync
+from .sync import StaleSyncWriteError, sync
 
 # Exit codes: 0 success, 1 failure (no new snapshot for sync), 2 unsafe state path or configuration,
 # 3 sync completed and wrote a snapshot but some GitHub or PR Hygiene data was incomplete.
@@ -65,6 +67,7 @@ ERROR_CODES = (
     (TooLargeError, "drive_too_large"),
     (DriveError, "drive_error"),
     (StaleDriftError, "drift_stale_snapshot"),
+    (StaleSyncWriteError, "stale_sync_write"),
     (DriftError, "drift_error"),
     (SlackError, "slack_error"),
     (IncompleteReadError, "github_incomplete_read"),
@@ -166,14 +169,15 @@ def bot_safe_supported(args):
 
 
 def sync_summary(result):
-    hygiene = result["pr_hygiene"]
-    # Mirrors the digest's freshness warning conditions.
-    partial = bool(result["github_read_errors"] or not hygiene.get("available") or hygiene.get("mixed_snapshots")
-                   or hygiene.get("stale_repos") or hygiene.get("expired_repos")
-                   or (hygiene.get("missing_prs_count") or 0) > 0)
+    decisions = result.get("decisions", {})
+    partial = bool(hygiene_degradation_reasons(result))
     return {"team": result["team"], "status": "partial" if partial else "complete",
             **{key: result[key] for key in ("open_prs", "linked_prs", "unmapped_prs", "unknown_prs", "epics")},
-            "github_read_errors": len(result["github_read_errors"])}
+            "github_read_errors": len(result["github_read_errors"]),
+            "decisions_available": decisions.get("available") is True,
+            "decisions_open": decisions.get("open_count", 0),
+            "decisions_active_blocking": decisions.get("active_blocking_count", 0),
+            "epics_overdue": result.get("epics_overdue", 0), "epics_changed": result.get("epics_changed", 0)}
 
 
 def out_file_name(value):
@@ -264,6 +268,7 @@ def main(argv=None):
             emit({"team": report["team"], "status": "ok", "dry_run": report["dry_run"],
                     "listed": report["listed"], "already_processed": report["already_processed"],
                     **{key: len(report[key]) for key in ("fetched", "would_fetch", "skipped")},
+                    "skipped_stubs": sum(row["reason"] == STUB_REASON for row in report["skipped"]),
                     **{key: report[key] for key in ("calendar_events", "calendar_docs", "search_files")
                        if key in report},
                     "last_modified_time": report["last_modified_time"]})

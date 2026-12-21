@@ -441,7 +441,7 @@ def test_cli_prints_calendar_counts_without_untrusted_titles(state, capsys, monk
     code, data = bot_safe(capsys, ["fetch-transcripts", "--team", "platform", "--state-dir", root(state)])
     assert code == 0 and HOSTILE not in json.dumps(data)
     assert data == {"ok": True, "team": "platform", "status": "ok", "dry_run": False, "listed": 1,
-                    "already_processed": 0, "fetched": 1, "would_fetch": 0, "skipped": 0, "calendar_events": 1,
+                    "already_processed": 0, "fetched": 1, "would_fetch": 0, "skipped": 0, "skipped_stubs": 0, "calendar_events": 1,
                     "calendar_docs": 1, "last_modified_time": None}
 
 
@@ -618,3 +618,32 @@ def test_transcript_write_os_errors_omit_the_file_id(state, capsys, monkeypatch)
     use_google(monkeypatch, google)
     assert cli.main(["fetch-transcripts", "--team", "platform", "--state-dir", root(state)]) == 1
     assert "doc-secret-id" not in capsys.readouterr().err
+
+
+def test_calendar_stub_only_and_both_revision_transitions(state):
+    google = standard_google()
+    google.events = [event("evt-1", "Platform Standup", doc_attachment("doc-one"))]
+    google.attached["doc-one"] = drive_file("doc-one", T1, mime=GOOGLE_DOC)
+    google.contents["doc-one"] = (
+        "# Notes by Gemini\n# Summary\nA summary wasn’t produced for this meeting.\n"
+        "# Details\nDetails weren’t produced for this meeting.\n"
+    ).encode()
+    stub = google.contents["doc-one"]
+    first = run(state, google)
+    assert any(row["reason"] == "empty_gemini_stub" for row in first["skipped"])
+    cursor = state.read_json(CURSOR)
+    assert cursor["ignored_stubs"]["doc-one"]["modified_time"] == T1
+    google.calls.clear()
+    run(state, google)
+    assert "doc-one" not in str(google.exports())
+    google.attached["doc-one"] = drive_file("doc-one", T2, mime=GOOGLE_DOC)
+    google.contents["doc-one"] = stub + b"# **Transcript**\nAlice: genuine.\n"
+    run(state, google)
+    assert "doc-one" not in state.read_json(CURSOR)["ignored_stubs"]
+    assert b"Alice" in state.read_bytes("transcripts/doc-one.txt")
+    google.attached["doc-one"] = drive_file("doc-one", "2026-12-17T09:00:00Z", mime=GOOGLE_DOC)
+    google.contents["doc-one"] = stub
+    run(state, google)
+    assert "doc-one" not in state.read_json(CURSOR)["files"]
+    with pytest.raises(FileNotFoundError):
+        state.read_bytes("transcripts/doc-one.txt")

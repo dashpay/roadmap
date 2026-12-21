@@ -27,6 +27,7 @@ from .drive_transcripts import (
     check_source,
     file_id,
     http_status,
+    is_empty_gemini_stub,
     read_cursor,
 )
 from .local_config import source_fingerprint
@@ -516,15 +517,20 @@ def prompt_transcripts(guard, allowed):
     read, selected, budget = transcript_reader(guard, allowed), [], MAX_PROMPT_TRANSCRIPT_CHARS
     entries = sorted(allowed.items(), key=lambda item: (timestamp(item[1]["modified_time"]), item[0]),
                      reverse=True)
-    for identifier, entry in entries[:MAX_PROMPT_TRANSCRIPTS]:
+    for identifier, entry in entries:
         data = read(identifier)
         if data is None or hashlib.sha256(data).hexdigest() != entry["sha256"]:
             continue
-        content = data.decode("utf-8", errors="strict")
-        if len(content) > budget:
+        try:
+            content = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if is_empty_gemini_stub(content) or len(content) > budget:
             continue
         budget -= len(content)
         selected.append((identifier, entry["sha256"], entry["modified_time"], content))
+        if len(selected) == MAX_PROMPT_TRANSCRIPTS:
+            break
     return selected
 
 

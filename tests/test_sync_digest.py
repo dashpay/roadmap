@@ -106,10 +106,10 @@ class GitHub:
         self.item["summary"] = text_value(value["text"])
 
 
-def read(platform, state, github, feed, **options):
+def read(platform, state, github, feed, *, now=NOW, **options):
     def reader(settings, repos, now):
         return read_snapshot(settings, repos, now=now, fetch=lambda _, name: feed[name])
-    return sync(platform, state, github, hygiene_reader=reader, now=NOW, **options)
+    return sync(platform, state, github, hygiene_reader=reader, now=now, **options)
 
 
 def snapshot_epic(state, key=EPIC):
@@ -206,10 +206,11 @@ def test_complete_sync_writes_only_changed_summary_and_preserves_human_clears(pl
     assert owner["owed_reviews_count"] == owner["active_prs"] == owner["late_prs_count"] == 0
     assert owner["slot_limit"] == 5 and owner["slot_capped"] is False and owner["hygiene_available"]
     assert snapshot["active_gates"] == platform.active_gates
-    report = read(platform, state, github, feed, sync_project=True, apply=True)
+    report = read(platform, state, github, feed, now=NOW + timedelta(seconds=1), sync_project=True, apply=True)
     assert report["applied_summaries"] == [EPIC]
     github.write.assert_called_once_with("project", "item", "summary", {"text": plan["value"]})
-    assert read(platform, state, github, feed, sync_project=True, apply=True)["summary_updates"] == []
+    again = read(platform, state, github, feed, now=NOW + timedelta(seconds=2), sync_project=True, apply=True)
+    assert again["summary_updates"] == []
 
 
 def test_missing_pr_only_invalidates_its_authors_lateness(platform, state):
@@ -218,6 +219,9 @@ def test_missing_pr_only_invalidates_its_authors_lateness(platform, state):
     known_pr = live_pr(PRIMARY, 300) | {"author": {"login": "shumkov"}}
     github.repo_reads[PRIMARY] = [unseen_pr, known_pr]
     feed["prs"]["prs"] = [hygiene_pr(PRIMARY, 300) | {"lateness": "late"}]
+    for number in range(301, 309):
+        github.repo_reads[PRIMARY].append(live_pr(PRIMARY, number, base="master"))
+        feed["prs"]["prs"].append(hygiene_pr(PRIMARY, number))
     feed["people"]["people"] = [
         {"login": "QuantumExplorer", "wip": {PRIMARY: 5}, "owes": [{"pr": f"{PRIMARY}#300"}]},
         {"login": "shumkov", "wip": {PRIMARY: 2}, "owes": []},
@@ -248,19 +252,16 @@ def test_recommendation_actors_have_stable_order_for_equal_casefold_logins(platf
 
 
 @pytest.mark.parametrize("incomplete_github", [False, True])
-def test_unmapped_recommendation_depends_on_github_not_hygiene(platform, state, incomplete_github):
+def test_unmapped_prs_are_counted_without_recommending_mapping(platform, state, incomplete_github):
     github, feed = GitHub(platform), make_feed(platform)
     github.repo_reads[PRIMARY] = [live_pr(PRIMARY, number) for number in range(200, 205)]
     feed["people"]["generated_at"] = EXPIRED
     if incomplete_github:
         github.repo_reads[OTHER] = IncompleteReadError("missing nested PR page")
     read(platform, state, github, feed)
-    actions = state.read_json("roadmap-state.json")["recommended_actions"]
-    unmapped = [action for action in actions if action["kind"] == "unmapped_prs"]
-    if incomplete_github:
-        assert unmapped == []
-    else:
-        assert len(unmapped) == 1 and len(unmapped[0]["pr_keys"]) == 5
+    snapshot = state.read_json("roadmap-state.json")
+    assert not any(action["kind"] == "unmapped_prs" for action in snapshot["recommended_actions"])
+    assert snapshot["board_freshness"]["unmapped_in_scope_prs"] == 5
 
 
 @pytest.mark.parametrize("incomplete_project", [False, True])
@@ -460,8 +461,8 @@ def test_digest_drift_budget_keeps_warning_header_and_footer(platform, state, ho
         lines = text.splitlines()
         assert "Warning: PR Hygiene snapshot unavailable" in lines[1]
         assert lines[2] == "Drift warning: synthetic warning."
-        assert ("standup drift" in text) is not hostile
         if not hostile:
+            assert "standup drift" in text
             assert "(Alice); +8 more" in text and 0 < text.count("Scope shift") < 50
         assert text.endswith("PR Hygiene dashboard>" if format_ == "slack"
                              else "[PR Hygiene dashboard](https://pr-hygiene.services.dash.org/)")
@@ -650,3 +651,220 @@ def test_summary_counts_all_open_prs_from_sync_totals(platform, state, capsys):
     snapshot["totals"] = {"open_prs": "3", "linked_prs": 1, "unmapped_prs": 1, "unknown_prs": 1}
     state.write_json("roadmap-state.json", snapshot)
     assert digest_cli(state, "--summary-only") == 1
+
+
+def test_small_lag_keeps_known_actions_and_strict_writeback(platform, state):
+    github, feed = GitHub(platform), make_feed(platform)
+    github.repo_reads[PRIMARY] = [live_pr(PRIMARY, 6807), live_pr(PRIMARY, 6808, "Fixes #17")]
+    github.repo_reads[PRIMARY] += [live_pr(PRIMARY, 900 + i) for i in range(198)]
+    feed["prs"]["prs"] = [hygiene_pr(PRIMARY, row["number"]) for row in github.repo_reads[PRIMARY]
+                          if row["number"] not in {6808, 900, 901, 902, 903}]
+    feed["prs"]["prs"][0]["lateness"] = "late"
+    result = read(platform, state, github, feed, sync_project=True)
+    snapshot = state.read_json("roadmap-state.json")
+    epic = snapshot_epic(state)
+    assert result["pr_hygiene"]["missing_prs_exceeded"] is False
+    assert epic["display_complete"] and not epic["hygiene_complete"]
+    assert "1 pending hygiene" in epic["pr_hygiene_summary"]
+    assert result["summary_updates"] == []
+    assert snapshot["board_freshness"]["pending_hygiene_prs_count"] == 5
+    kinds = {row["kind"] for row in snapshot["recommended_actions"]}
+    assert {"merge_ready", "late_blocking_pr"} <= kinds and "unmapped_prs" not in kinds
+    assert "pending next scrape" in render(snapshot)
+
+
+@pytest.mark.parametrize("failure", [OSError("disk"), "unsafe"])
+def test_history_failure_leaves_committed_snapshot(platform, state, monkeypatch, tmp_path, failure):
+    if failure == "unsafe":
+        state.write_json("backups/sentinel.json", {})
+        (state.team_root / "history").symlink_to(tmp_path, target_is_directory=True)
+    else:
+        write = state.write_json
+
+        def fail_archive(path, value):
+            if path.startswith("history/"):
+                raise failure
+            write(path, value)
+
+        monkeypatch.setattr(state, "write_json", fail_archive)
+    result = read(platform, state, GitHub(platform), make_feed(platform))
+    assert ("history_unsafe_path" if failure == "unsafe" else "history_write_failed") in result["warnings"]
+    assert state.read_json("roadmap-state.json")["schema_version"] == 1
+
+
+def test_same_day_history_preserves_coverage_and_rejects_older_writer(platform, state):
+    from dash_roadmap.sync import StaleSyncWriteError
+
+    github, feed = GitHub(platform), make_feed(platform)
+    original = NOW
+
+    def at(moment):
+        return sync(platform, state, github, now=moment, hygiene_reader=lambda settings, repos, now:
+                    read_snapshot(settings, repos, now=now, fetch=lambda _, name: feed[name]))
+
+    at(original)
+    path = f"history/{original.date()}.json"
+    healthy = state.read_bytes(path)
+    github.repo_reads[PRIMARY] = IncompleteReadError("offline")
+    at(original + timedelta(minutes=1))
+    assert state.read_bytes(path) == healthy
+    assert not state.read_json("roadmap-state.json")["delta"]["compared_fields"]["linked_prs"]
+    github.repo_reads.clear()
+    at(original + timedelta(minutes=2))
+    delta = state.read_json("roadmap-state.json")["delta"]
+    assert delta["baseline_kind"] == "same_day"
+    assert delta["compared_fields"]["linked_prs"]
+    assert not any(epic["changed_since_baseline"] for epic in state.read_json("roadmap-state.json")["epics"])
+    with pytest.raises(StaleSyncWriteError):
+        at(original)
+
+
+def test_decision_anchor_loss_and_recovery_do_not_invent_changes(platform, state):
+    github, feed = GitHub(platform), make_feed(platform)
+    decision = {"id": "D-61", "level": "critical", "status": "needsYou", "project": None,
+                "links": [], "anchors": [(PRIMARY, 17)]}
+    healthy = {"available": True, "anchors_available": True, "error": None, "items": [decision]}
+    read(platform, state, github, feed, decisions_reader=lambda _: healthy)
+    assert snapshot_epic(state)["derived_health"] == "At Risk"
+    assert snapshot_epic(state)["health_stale"]
+    assert snapshot_epic(state)["open_decision_ids"] == ["D-61"]
+
+    broken = healthy | {"anchors_available": False, "items": [decision | {"anchors": []}]}
+    read(platform, state, github, feed, now=NOW + timedelta(minutes=1), decisions_reader=lambda _: broken)
+    snapshot = state.read_json("roadmap-state.json")
+    assert snapshot_epic(state)["derived_health"] == "On Track"
+    assert snapshot["delta"]["compared_fields"]["status"]
+    assert not snapshot["delta"]["compared_fields"]["derived_health"]
+    assert not snapshot["delta"]["compared_fields"]["decisions"]
+    assert snapshot["delta"]["decisions_removed_from_scope"] == []
+
+    read(platform, state, github, feed, now=NOW + timedelta(minutes=2), decisions_reader=lambda _: healthy)
+    snapshot = state.read_json("roadmap-state.json")
+    assert snapshot["delta"]["compared_fields"]["derived_health"]
+    assert snapshot["delta"]["compared_fields"]["decisions"]
+    assert snapshot["delta"]["decisions_added_to_scope"] == []
+    assert snapshot["delta"]["epic_changes"] == {}
+
+
+def test_prior_day_baseline_ignores_future_and_corrupt_history_when_decisions_disabled(platform, state):
+    from dataclasses import replace
+
+    from dash_roadmap.pr_hygiene import isoformat
+
+    platform = replace(platform, decisions={"enabled": False})
+    github, feed = GitHub(platform), make_feed(platform)
+    old = NOW - timedelta(days=2)
+    stamp = isoformat(old - timedelta(minutes=1))
+    for endpoint in feed.values():
+        endpoint["generated_at"] = stamp
+    for repo in feed["repos"]["repos"]:
+        repo["data_as_of"] = stamp
+    read(platform, state, github, feed, now=old)
+    previous = state.read_json("roadmap-state.json")
+    state.write_bytes(f"history/{(NOW - timedelta(days=1)).date()}.json", b"corrupt json")
+    state.write_json(f"history/{(NOW + timedelta(days=1)).date()}.json", previous)
+    feed = make_feed(platform)
+    github.item["status"] = select_value("Done")
+    read(platform, state, github, feed)
+    delta = state.read_json("roadmap-state.json")["delta"]
+    assert delta["baseline_kind"] == "prior_day" and delta["baseline_generated_at"] == isoformat(old)
+    assert delta["compared_fields"]["derived_health"]
+    assert delta["epic_changes"][EPIC]["status"] == {"before": "In Progress", "after": "Done"}
+
+
+def test_pr_scope_uses_live_milestone_branch_and_links_before_projection(platform, state):
+    github, feed = GitHub(platform), make_feed(platform)
+    github.repo_reads[PRIMARY] = [
+        live_pr(PRIMARY, 200, base="v5.3-dev", milestone="v5.3.0"),
+        live_pr(PRIMARY, 201, base="master", milestone="v5.2.0"),
+        live_pr(PRIMARY, 202, base="v5.2-dev"),
+        live_pr(PRIMARY, 203, "Fixes #17", base="master"),
+    ]
+    feed["prs"]["prs"] = [hygiene_pr(PRIMARY, number) for number in range(200, 204)]
+    choices = {"available": True, "anchors_available": True, "error": None, "items": [
+        {"id": f"D-{number}", "level": "low", "status": "needsYou", "project": None,
+         "links": [{"direction": "blocks", "target": {"kind": "pullRequest", "repo": PRIMARY, "number": number}}]}
+        for number in range(200, 204)
+    ]}
+    read(platform, state, github, feed, decisions_reader=lambda _: choices)
+    decisions = state.read_json("roadmap-state.json")["decisions"]
+    assert decisions["active_blocking_count"] == 3
+    assert decisions["other_scoped_open_count"] == 1
+    assert [row["id"] for row in decisions["items"]] == ["D-201", "D-202", "D-203", "D-200"]
+
+
+def test_stale_repo_is_hard_degradation_even_without_linked_prs(platform, state):
+    from dash_roadmap.cli import sync_summary
+
+    github, feed = GitHub(platform), make_feed(platform)
+    feed["repos"]["repos"][0]["stale"] = True
+    result = read(platform, state, github, feed, sync_project=True)
+    assert result["pr_hygiene"]["available"]
+    assert sync_summary(result)["status"] == "partial" and result["summary_updates"] == []
+    assert not snapshot_epic(state)["display_complete"]
+
+
+def test_overlapping_syncs_lock_publish_and_reject_older_writer(platform, state, monkeypatch):
+    import fcntl
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from dash_roadmap.sync import StaleSyncWriteError
+
+    github, feed = GitHub(platform), make_feed(platform)
+    publishing, release, older_ready = Event(), Event(), Event()
+    write = state.write_json
+    decisions = {"available": True, "anchors_available": True, "error": None, "items": []}
+
+    def controlled_write(path, value):
+        if path == "roadmap-state.json":
+            publishing.set()
+            assert release.wait(5)
+        write(path, value)
+
+    def older(_):
+        older_ready.set()
+        return decisions
+
+    monkeypatch.setattr(state, "write_json", controlled_write)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        newer = pool.submit(read, platform, state, github, feed, now=NOW + timedelta(seconds=1),
+                            decisions_reader=lambda _: decisions)
+        try:
+            assert publishing.wait(5)
+            with os.fdopen(os.open(state.team_root / "sync.lock", os.O_RDWR), "rb") as fd:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            old = pool.submit(read, platform, state, github, feed, decisions_reader=older)
+            assert older_ready.wait(5) and not old.done()
+        finally:
+            release.set()
+        newer.result(timeout=5)
+        with pytest.raises(StaleSyncWriteError):
+            old.result(timeout=5)
+
+
+def test_preview_derives_overdue_from_original_time_and_preserves_input(platform, state):
+    from copy import deepcopy
+
+    from dash_roadmap.pr_hygiene import isoformat
+    from dash_roadmap.sync import recompute_snapshot_for_preview
+
+    github, feed = GitHub(platform), make_feed(platform)
+    read(platform, state, github, feed)
+    legacy = state.read_json("roadmap-state.json")
+    legacy.pop("delta")
+    legacy["generated_at"] = isoformat(NOW + timedelta(days=2))
+    legacy["source_fingerprint"] = "synthetic-fingerprint"
+    copy = deepcopy(legacy)
+    decisions = {"available": False, "anchors_available": False, "error": "decisions_unconfigured", "items": []}
+    preview = recompute_snapshot_for_preview(legacy, platform, decisions)
+    epic = next(row for row in preview["epics"] if row["key"] == EPIC)
+    assert legacy == copy and preview["generated_at"] == legacy["generated_at"]
+    assert preview["source_fingerprint"] == legacy["source_fingerprint"]
+    assert epic["overdue"] and epic["days_overdue"] == 2 and epic["health_stale"]
+    assert epic["needs_attention"] and epic["derived_health"] == "At Risk"
+    assert any("Gate overdue by 2d" in reason for reason in epic["blocked_reasons"])
+    assert not preview["active_release_pr_classification_complete"]
+    assert preview["delta"]["baseline_kind"] == "none"

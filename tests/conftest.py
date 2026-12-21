@@ -17,3 +17,15 @@ def platform():
 @pytest.fixture
 def state(tmp_path):
     return StateGuard(tmp_path.resolve() / "runtime", "platform")
+
+
+@pytest.fixture(autouse=True)
+def offline_decisions(monkeypatch):
+    from dash_roadmap import sync
+
+    def fake(settings, **kwargs):
+        enabled = settings.get("enabled", False)
+        return {"available": enabled, "anchors_available": enabled,
+                "error": None if enabled else "decisions_disabled", "items": []}
+
+    monkeypatch.setattr(sync, "read_decisions", fake)

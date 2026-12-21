@@ -24,6 +24,8 @@ github:
       tracked_branches: []
       milestone_prefixes: []
 pr_hygiene:
+  max_missing_prs_abs: 10
+  max_missing_prs_pct: 10.0
   base_url: https://pr-hygiene.services.dash.org
   dashboard_url: https://pr-hygiene.services.dash.org/
   max_snapshot_age_hours: 3
@@ -41,3 +43,9 @@ status_mapping:
   in_progress: [In Progress]
   todo: [Todo]
   ignored: [Will Not Implement]
+
+decisions:
+  enabled: true
+  base_url: https://decisions.services.dash.org
+  provider: http
+  max_items_in_digest: 5
