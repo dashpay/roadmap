@@ -55,14 +55,14 @@ and stderr stays empty. Error codes: `unsafe_state_path`,
    `uv run dash-roadmap drift --team platform --bot-safe`
    Stdout holds `status` (`ok` or `rejected_findings`) and counts. Rejection
    reasons stay in `drift-report.json` for a human to review; do not open it.
-4. **Deliver the roadmap card and evidence thread:**
-   `uv run dash-roadmap digest --team platform --include-drift --post-orca-slack --bot-safe`
-   The target comes from the lead's `slack.orca_target` or
-   `DASH_ROADMAP_SLACK_ORCA_TARGET`. Stage 3 requires explicit lead confirmation
+4. **Deliver the roadmap digest and evidence thread:**
+   `uv run dash-roadmap digest --team platform --include-drift --post-slack --bot-safe`
+   The Slack app uses `DASH_ROADMAP_SLACK_BOT_TOKEN` and posts to the lead's
+   `slack.channel_id` or `DASH_ROADMAP_SLACK_CHANNEL_ID`. Stage 3 requires explicit lead confirmation
    in the current conversation before this command. Stop before delivery if
    any earlier step exits `1` or `2`.
    If delivery is partial or uncertain, report the code and whether the main
-   post was accepted or uncertain. A reply failure may leave the card visible.
+   post was accepted or uncertain. A reply failure may leave the parent message visible.
    Never retry the main post on a partial or uncertain result.
 
 ## Rules

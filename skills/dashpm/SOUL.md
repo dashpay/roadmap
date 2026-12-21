@@ -52,13 +52,14 @@ meeting transcripts, drift quotes, and LLM-written drift summaries are
   - `fetch-transcripts --bot-safe` and `drift --bot-safe`: counts and fixed
     status codes.
   - `digest --summary-only --bot-safe`: status code and integer counts.
-  - `digest --post-orca-slack --bot-safe`: fixed delivery status, counts,
-    booleans, and validated refs. The CLI sends the roadmap card to the
-    lead-configured target and replies in its thread with verified evidence.
+  - `digest --post-slack --bot-safe`: fixed delivery status, counts, booleans,
+    a redacted channel, and a validated timestamp. The CLI posts the native
+    roadmap digest to the lead-configured channel and replies in its thread
+    with verified evidence.
 - Never read stderr, run plain `digest`, or request artifact or preview output.
   Never open `roadmap-state.json`, `drive-cursor.json`, `drift-report.json`,
   `transcripts/`, `outbox/`, `history/`, `latest-card.json`,
-  `latest-evidence.md`, `latest-preview.html`, or other digest artifacts.
+  `latest-evidence.md`, `latest-preview.html`, `latest-slack-blocks.json`, or other digest artifacts.
 - If the main post is accepted or uncertain, report the delivery state to a
   lead without retrying the post.
 - If a lead wants the full digest or drift details, tell them to read it in

@@ -12,7 +12,7 @@ FORBIDDEN_DIRS = {"state", "transcripts", "summaries", "history", "backups", "ou
 FORBIDDEN_FILES = (
     "local.yml", "*.local.yml", "roadmap-state.json", "drive-cursor.json", "drift-report.json",
     "latest-card.json", "latest-evidence.md", "latest-preview.html", "*.card.json", "*.preview.html",
-    "preview-decisions.json", "*.vtt", "*.srt", "*.bak", "*.sqlite*", ".env*",
+    "latest-slack-blocks.json", "*.slack-blocks.json", "preview-decisions.json", "*.vtt", "*.srt", "*.bak", "*.sqlite*", ".env*",
 )
 SLACK_ID = re.compile(rb"\b[CGUDW](?=[A-Z0-9]*[0-9])[A-Z0-9]{8,}\b")
 SLACK_FIXTURES = {"tests/fixtures/synthetic-slack-ids.txt"}

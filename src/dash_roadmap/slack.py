@@ -13,15 +13,14 @@ from urllib.request import Request, build_opener
 from uuid import uuid4
 
 from .digest import (
-    MAX_SLACK_THREAD_CHUNKS,
     ORCA_EVIDENCE_LIMIT,
-    SLACK_THREAD_LIMIT,
     serialize_card,
     size,
     validate_orca_card,
 )
 from .local_config import SLACK_ORCA_SHAPE
 from .pr_hygiene import RejectRedirects
+from .slack_blocks import MESSAGE_OPTIONS, InvalidBlocks, validate_message
 
 API = "https://slack.com/api/chat.postMessage"
 ENV_TOKEN = "DASH_ROADMAP_SLACK_BOT_TOKEN"
@@ -89,33 +88,20 @@ def send_message(payload, channel, token):
 
 def post_digest(payload, channel, token, evidence=()):
     """Validate the whole native Slack digest before posting either message."""
-    blocks = payload.get("blocks")
-    if (not isinstance(blocks, list) or not 1 <= len(blocks) <= 50
-            or not isinstance(payload.get("text"), str) or not 1 <= len(payload["text"]) <= 4000
-            or len(evidence) > MAX_SLACK_THREAD_CHUNKS
-            or any(not isinstance(text, str) or not 1 <= size(text) <= SLACK_THREAD_LIMIT for text in evidence)):
-        raise SlackError("Invalid Slack digest payload")
-    for block in blocks:
-        if block["type"] == "section":
-            entries = block.get("fields", [block.get("text")])
-            maximum = 2000 if "fields" in block else 3000
-        elif block["type"] == "header":
-            entries, maximum = [block["text"]], 150
-        elif block["type"] == "context":
-            entries, maximum = block["elements"], 3000
-        elif block["type"] == "divider":
-            continue
-        else:
-            raise SlackError("Invalid Slack digest block")
-        if not 1 <= len(entries) <= 10 or any(not 1 <= len(entry["text"]) <= maximum for entry in entries):
-            raise SlackError("Invalid Slack digest block text")
+    if not isinstance(evidence, (list, tuple)):
+        raise SlackError("Invalid Slack evidence replies")
+    try:
+        validate_message(payload, parent=True)
+        for reply in evidence:
+            validate_message(reply)
+    except InvalidBlocks as exc:
+        raise SlackError(str(exc)) from None
 
-    main = send_message(payload, channel, token)
+    main = send_message(payload | MESSAGE_OPTIONS, channel, token)
     sent = 0
-    for text in evidence:
+    for reply in evidence:
         try:
-            send_message({"text": text, "thread_ts": main["ts"], "parse": "none", "link_names": False,
-                          "unfurl_links": False, "unfurl_media": False}, channel, token)
+            send_message(reply | MESSAGE_OPTIONS | {"thread_ts": main["ts"]}, channel, token)
         except SlackError:
             return main | {"ok": False, "error_code": "slack_reply_failed", "main_posted": True,
                            "evidence_attempted": True, "evidence_posted": False, "evidence_chunks_posted": sent}

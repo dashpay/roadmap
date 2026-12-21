@@ -45,8 +45,8 @@ def test_card_plain_title_and_field_labels(platform, state):
     assert card["title"] == title
     assert card["blocks"][0]["fields"][0]["label"] == label
     payload, _ = digest.render_slack_blocks(model)
-    assert payload["blocks"][0]["text"] == {"type": "plain_text", "text": title}
-    assert payload["blocks"][2]["fields"][0]["text"].startswith("*5.2 Testing (Dec 15) &amp; Review*\n")
+    assert payload["blocks"][0]["text"]["text"] == "*Dash &amp; Platform [Testing] roadmap · 5.2*"
+    assert payload["blocks"][2]["rows"][1][0]["text"] == "Testing (Dec 15) & Review"
     preview = digest.render_preview_html(card, "")
     assert "<h1>Dash &amp; Platform [Testing] · v5.2 Roadmap</h1>" in preview
     assert "<dt>5.2 Testing (Dec 15) &amp; Review</dt>" in preview
@@ -117,37 +117,6 @@ def test_card_limits_count_serialized_bytes_and_trimmed_code_points():
     # Zod uses trimmed lengths, while the file limit counts the original encoding.
     with pytest.raises(ValueError, match="payload budget"):
         digest.validate_orca_card({"title": "x", "blocks": [{"type": "text", "text": " " * 262_144 + "x"}]})
-
-
-def test_evidence_packs_individual_items_after_escaping_and_keeps_proofs():
-    proof = digest.Proof("private_meeting_id", "f" * 64, 15, 1015)
-    quote = digest.Row(("“", digest.Prose("&" * 1000 + "\nnext line", multiline=True), "” · ", proof))
-    model = digest.EvidenceModel({"drift": [quote] * 8})
-    packed = digest.render_evidence_slack(model)
-    assert len(packed.chunks) == 5
-    assert packed.retained_counts == {"drift": 5} and packed.omitted_counts == {"drift": 3}
-    for chunk in packed.chunks:
-        assert len(chunk.encode()) <= 3850
-        assert "`private_meeting_id`" in chunk and "`sha256:" + "f" * 64 + "`" in chunk
-        assert "truncated; see local state" in chunk
-        assert "&amp;" in chunk and "&amp;amp;" not in chunk
-    assert "3 drift" in packed.chunks[-1]
-
-
-def test_slack_evidence_stops_after_first_overflowing_decision():
-    decisions = [digest.Row((f"D-{index} ", "x" * 3000)) for index in range(1, 6)]
-    decisions += [digest.Row(("D-6 ", "x" * 1000)), digest.Row(("D-7 short",))]
-    evidence = digest.EvidenceModel({
-        "decisions": decisions,
-        "done_epics": [digest.Row(("Done detail",))],
-        "unmapped_owners": [digest.Row(("Owner detail",))],
-    })
-    packed = digest.render_evidence_slack(evidence)
-    assert len(packed.chunks) == 5
-    assert packed.retained_counts == {"decisions": 5}
-    assert packed.omitted_counts == {"decisions": 2, "done_epics": 1, "unmapped_owners": 1}
-    assert "D-5" in packed.chunks[-1]
-    assert "D-7 short" not in packed.chunks[-1]
 
 
 def test_markdown_cascade_caps_large_decision_list_and_counts_local_only():
@@ -402,7 +371,7 @@ def test_card_excerpts_an_oversized_first_epic_and_decision(platform, state):
 
     snapshot = drift_fixture(platform, state)
     epic = next(epic for epic in snapshot["epics"] if epic["gate"] in snapshot["active_gates"])
-    epic.update(title="Review " + "&" * 500, status="In Progress", health_stale=True)
+    epic.update(title="Review " + "&" * 2500, status="In Progress", health_stale=True)
     questions = [
         {"id": identifier, "level": "high", "status": "needsYou", "blocks_release": False,
          "blocks_active_gate": True, "question": question, "epic_keys": [], "pr_keys": []}
@@ -412,17 +381,15 @@ def test_card_excerpts_an_oversized_first_epic_and_decision(platform, state):
     config = replace(platform, github=platform.github | {"project_number": 42})
     model = digest.DigestModel(snapshot, config)
 
-    payload, packed = digest.render_slack_blocks(model)
-    attention = next(block["text"]["text"] for block in payload["blocks"]
-                     if isinstance(block.get("text"), dict) and "*Needs Attention*" in block["text"]["text"])
-    assert "Review &amp;" in attention and "truncated; see local state" in attention
+    card, packed = digest.render_orca_card(model)
+    attention = next(block["text"] for block in card["blocks"] if "**Needs Attention**" in block.get("text", ""))
+    assert "Review &" in attention and "truncated; see local state" in attention
     assert "No attention epics to display." not in attention
     assert "Project #42 Health still On Track" in attention
-    assert any("stale Health on Project #42" in block.get("text", {}).get("text", "") for block in payload["blocks"])
-    decisions = next(block["text"]["text"] for block in payload["blocks"]
-                     if isinstance(block.get("text"), dict) and "*Open Blocking Decisions*" in block["text"]["text"])
-    assert "|D-1>" in decisions and "truncated; see local state" in decisions
-    assert "|D-2>" not in decisions and "D-2" in "\n".join(packed.chunks)
+    assert any("stale Health on Project #42" in block.get("text", "") for block in card["blocks"])
+    decisions = next(block["text"] for block in card["blocks"] if "**Open Blocking Decisions**" in block.get("text", ""))
+    assert "[D-1]" in decisions and "truncated; see local state" in decisions
+    assert "[D-2]" not in decisions and "D-2" in "\n".join(packed.chunks)
 
 
 def test_card_distinguishes_overflow_from_empty_sections(platform, state, monkeypatch):

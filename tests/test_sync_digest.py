@@ -551,7 +551,10 @@ def test_post_slack_sends_safe_payload_and_prints_only_status(platform, state, c
     assert payload["channel"] == CHANNEL and payload["blocks"]
     assert "ship it" not in json.dumps(payload)
     assert evidence["channel"] == CHANNEL and evidence["thread_ts"] == "1765792800.000100"
-    assert "ship it" in evidence["text"] and "&lt;!channel&gt;" in evidence["text"]
+    proof = evidence["blocks"][1]["elements"][0]["text"]
+    assert "ship it" in proof and "&lt;!channel&gt;" in proof
+    assert evidence["parse"] == "none" and evidence["link_names"] is False
+    assert evidence["unfurl_links"] is False and evidence["unfurl_media"] is False
 
 
 

@@ -34,7 +34,7 @@ team: platform
 slack:
   stage: 1                                 # 1, 2, or 3 (see rollout below)
   channel_id: "REPLACE_WITH_SLACK_CHANNEL_ID"
-  orca_target: "REPLACE_WITH_SLACK_ORCA_TARGET"
+  # orca_target: "REPLACE_WITH_SLACK_ORCA_TARGET"  # optional Orca-format delivery
   mention_leads: ["REPLACE_WITH_SLACK_USER_ID"]
 drive:                                     # optional when calendar or drive_search is set
   folder_id: "REPLACE_WITH_DRIVE_FOLDER_ID"
@@ -131,7 +131,7 @@ report built from another source (with a warning) until `drift` runs again.
 | `DASH_ROADMAP_GOOGLE_ACCESS_TOKEN` | `fetch-transcripts` | OAuth access token for an account that can read the transcript sources: `drive.readonly`, plus `calendar.readonly` for the `calendar` source and `documents.readonly` for `docs_api: true`. Tokens are short-lived; refresh before each run. Not needed for `drive_search`. |
 | `ORCA_CLI_COMMAND` | `fetch-transcripts`, `digest --post-orca-slack` | Optional path to the Orca CLI (defaults to `orca` on `PATH`). |
 | `DASH_ROADMAP_SLACK_ORCA_TARGET` | `digest --post-orca-slack` | Optional private override for `slack.orca_target`. Use `slack:<workspace-id>:<channel-id>`. |
-| `DASH_ROADMAP_DECISIONS_TOKEN` | `sync` | Separately provisioned read-only Decisions token. Requests use GET at the pinned `https://decisions.services.dash.org` origin. Without a token, sync reports Decisions unavailable and continues. |
+| `DASH_ROADMAP_DECISIONS_TOKEN` | `sync` | Optional read-only Decisions token. Requests use GET at the pinned `https://decisions.services.dash.org` origin. Without it, the digest shows `Blocking decisions · Register status unavailable`. |
 | `DASH_ROADMAP_LLM_URL` | `drift` | HTTPS endpoint ending in `/chat/completions` (OpenAI-compatible) or `/v1/messages` (Anthropic). Plain HTTP is accepted only for a loopback host (`127.0.0.1`, `::1`, `localhost`), such as a local OpenAI-compatible proxy at `http://127.0.0.1:8318/v1/chat/completions`. |
 | `DASH_ROADMAP_LLM_API_KEY` | `drift` | Key for a dedicated, isolated LLM API account. |
 | `DASH_ROADMAP_LLM_MODEL` | `drift` | Environment-selected model name. Set to `gpt-6.2-sol` for DashPM. |
@@ -140,13 +140,16 @@ report built from another source (with a warning) until `drift` runs again.
 
 `gh auth` with `read:project` covers `sync`. The CLI never logs tokens or keys.
 
-## 4. Slack connector and "Who can ask"
+## 4. Slack app and “Who can ask”
 
-1. Add a Slack connector to the `DashPM` bot only. Do not reuse a personal bot's
-   connector.
-2. Invite the bot to exactly the channel for the current stage.
-3. Set Orca's **Who can ask** sender allowlist for the bot to the people listed for the
-   current stage. Messages from anyone else are ignored at the runtime layer.
+1. In Slack app settings, give the approved DashPM app the bot scope `chat:write`.
+   Install or reinstall it in the workspace to apply the scope. [Slack OAuth scopes](https://docs.slack.dev/reference/scopes/chat.write/).
+2. Store its bot token as `DASH_ROADMAP_SLACK_BOT_TOKEN` in DashPM's private runtime
+   environment or private secret configuration. Keep the token out of Git, logs and chat.
+3. Invite the app to the approved channel for the current stage and set its channel ID
+   in the private `slack.channel_id` binding. The pilot channel is `#pmtest`.
+4. For inbound requests, link the DashPM Slack connector in Orca and configure **Who can
+   ask** with the stage's sender allowlist.
 
 ## 5. Staged rollout
 
@@ -164,20 +167,20 @@ in the Stage 3 team channel requires explicit lead confirmation in the current c
 
 ### Phase 1 with Orca
 
-Orca supplies Google access for a configured `drive_search` source and Slack access for
-the lead-configured `slack.orca_target`. The tool-less LLM endpoint serves `drift`.
+Orca supplies Google access for a configured `drive_search` source. The tool-less LLM
+endpoint serves `drift`. DashPM delivers through Slack's `chat.postMessage` API.
 
 ```sh
 uv run dash-roadmap sync --team platform --bot-safe
 uv run dash-roadmap fetch-transcripts --team platform --bot-safe
 uv run dash-roadmap drift --team platform --bot-safe
-uv run dash-roadmap digest --team platform --include-drift --post-orca-slack --bot-safe
+uv run dash-roadmap digest --team platform --include-drift --post-slack --bot-safe
 ```
 
-The CLI posts a compact roadmap card, then replies in its thread with verified meeting
-excerpts, transcript proofs, and overflow rows. The wrapper binds the destination to the
-configured target in bot-safe mode and validates the returned Slack coordinates before
-handing off the evidence. The bot never invokes `orca slack post` or `decide` directly
+The CLI posts a native gate table and three independent collapsible disclosures. It then
+threads the verified findings, complete meeting excerpts, transcript proofs, and PR
+observations beneath the returned Slack timestamp. The CLI validates the parent and every
+reply before posting. The bot never invokes `orca slack post` or `decide` directly
 and never reads `outbox/`, `history/`, or card, evidence, and preview files. If delivery
 is partial or uncertain, report it before considering another post.
 
@@ -190,11 +193,13 @@ and posting flags.
 
 ```sh
 uv run dash-roadmap digest --team platform --state-dir /tmp/dash-roadmap-preview --include-drift \
-  --card-file latest-card.json --evidence-file latest-evidence.md --preview-html latest-preview.html
+  --slack-blocks-file latest-slack-blocks.json
 ```
 
-Open `teams/platform/latest-preview.html` under the temporary root. It contains a local
-approximation of the card and thread, validation counts, and inert raw inspectors.
+Open `teams/platform/latest-slack-blocks.json` under the temporary root. The `parent` and
+`replies` contain the native Block Kit payloads. Delivery binds the channel and the parent
+timestamp. The optional Orca-format tools `--card-file`, `--preview-html`, and
+`--post-orca-slack` use Orca's card format.
 To enrich a legacy snapshot offline, place a private `preview-decisions.json` in the copied
 team directory with `fetched_at`, the Decisions API's `items` array, and the roadmap
 endpoint's response in `roadmap`. The CLI re-derives snapshot signals in memory.

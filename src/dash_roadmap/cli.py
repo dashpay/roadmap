@@ -154,6 +154,7 @@ def parser(bot_safe=False):
     delivery.add_argument("--post-orca-slack", action="store_true",
                           help="Post a card and evidence thread to the configured Orca Slack target")
     delivery.add_argument("--card-file", metavar="FILENAME", help="Write an Orca card JSON file")
+    delivery.add_argument("--slack-blocks-file", metavar="FILENAME", help="Write offline native Slack parent and replies")
     options["digest"].add_argument("--evidence-file", metavar="FILENAME", help="Write the evidence thread Markdown")
     options["digest"].add_argument("--preview-html", metavar="FILENAME", help="Write an offline HTML preview")
     options["digest"].add_argument("--orca-target", help="Override the Orca Slack target for a human run")
@@ -189,7 +190,7 @@ def output(result):
 
 def bot_safe_supported(args):
     if args.command == "digest":
-        return (args.preview_html is None and args.evidence_file is None
+        return (args.preview_html is None and args.evidence_file is None and args.slack_blocks_file is None
                 and (args.summary_only or args.post_slack or args.post_orca_slack or args.out_file is not None))
     if args.command == "sync":
         return not args.sync_project
@@ -212,15 +213,15 @@ def digest_artifacts(args, command):
     posting = args.post_slack or args.post_orca_slack
     if args.orca_target is not None and not args.post_orca_slack:
         command.error("--orca-target requires --post-orca-slack")
-    if args.preview_html is not None:
-        if posting or args.summary_only:
-            command.error("--preview-html requires offline artifact mode")
+    if args.preview_html is not None and (posting or args.summary_only or args.slack_blocks_file):
+        command.error("--preview-html requires offline Orca artifact mode")
+    if args.preview_html is not None or args.slack_blocks_file is not None:
         if not args.state_dir:
-            raise UnsafeStatePathError("--preview-html requires an explicit isolated --state-dir")
+            raise UnsafeStatePathError("Offline preview requires an explicit isolated --state-dir")
         live = Path(DEFAULT_STATE_DIR).expanduser().resolve()
         preview = Path(args.state_dir).expanduser().resolve()
         if Path(str(preview).casefold()).is_relative_to(Path(str(live).casefold())):
-            raise UnsafeStatePathError("--preview-html requires an isolated state root")
+            raise UnsafeStatePathError("Offline preview requires an isolated state root")
     if args.evidence_file is not None and not any(
             option is not None for option in (args.out_file, args.card_file, args.preview_html)):
         command.error("--evidence-file requires --out-file, --card-file, or --preview-html")
@@ -231,7 +232,8 @@ def digest_artifacts(args, command):
     artifacts = {}
     seen = set(RESERVED_STATE_FILES)
     for key, suffixes in (("out_file", OUT_FILE_SUFFIXES), ("card_file", (".json",)),
-                          ("evidence_file", OUT_FILE_SUFFIXES), ("preview_html", (".html",))):
+                          ("evidence_file", OUT_FILE_SUFFIXES), ("preview_html", (".html",)),
+                          ("slack_blocks_file", (".json",))):
         name = getattr(args, key)
         if name is None:
             continue
@@ -279,7 +281,7 @@ def preview_snapshot(snapshot, config, state):
 def digest_drift(args, snapshot, state, local):
     if not args.include_drift:
         return None, {}
-    if args.preview_html:
+    if args.preview_html or args.slack_blocks_file:
         cursor = read_cursor(state, args.team)
         folder = cursor["folder_id"] if cursor else None
         fingerprint = cursor["source_fingerprint"] if cursor else None
@@ -291,10 +293,10 @@ def digest_drift(args, snapshot, state, local):
 
 def run_digest(args, config, state, artifacts, command, emit):
     snapshot = load_snapshot(state, args.team, config)
-    if args.preview_html:
+    offline = bool(args.preview_html or args.slack_blocks_file)
+    if offline:
         snapshot = preview_snapshot(snapshot, config, state)
-    local = (load_local(state) if args.post_slack or args.post_orca_slack or (args.include_drift and not args.preview_html)
-             else None)
+    local = (load_local(state) if args.post_slack or args.post_orca_slack or (args.include_drift and not offline) else None)
     target = None
     if args.post_orca_slack:
         if args.bot_safe and args.orca_target is not None and args.orca_target != local.slack_orca_target:
@@ -308,13 +310,14 @@ def run_digest(args, config, state, artifacts, command, emit):
         return 0
 
     model = DigestModel(snapshot, config, drift, active_files)
-    if args.post_slack:
-        payload, evidence = render_slack_blocks(model)
-        result = post_digest(payload, local.require_slack_channel(), slack_token(), evidence.chunks)
-        emit(result)
-        return int(not result["ok"])
-
     contents = {}
+    if args.post_slack or args.slack_blocks_file:
+        parent, replies = render_slack_blocks(model)
+        if args.post_slack:
+            result = post_digest(parent, local.require_slack_channel(), slack_token(), replies)
+            emit(result)
+            return int(not result["ok"])
+        contents["slack_blocks_file"] = serialize_card({"parent": parent, "replies": replies})
     if args.post_orca_slack or args.card_file or args.evidence_file or args.preview_html:
         card, packed = render_orca_card(model)
         evidence = packed.chunks[0] if packed.chunks else ""

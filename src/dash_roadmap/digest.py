@@ -22,6 +22,12 @@ from .decisions import DECISION_ID, DECISION_SORT_KEY, status_category, trusted_
 from .drive_transcripts import FILE_ID, GOOGLE_DOC, SHA256
 from .local_config import DRIVE_FOLDER_SHAPE
 from .pr_hygiene import hygiene_degradation_reasons, timestamp
+from .slack_blocks import (
+    MAX_SECTION_CHARS,
+    MESSAGE_OPTIONS,
+    InvalidBlocks,
+    validate_message,
+)
 from .sync import in_scope_prs
 
 LIMIT = 3900
@@ -44,7 +50,7 @@ DRIFT_QUOTE = 120
 DRIFT_EVIDENCE = 2
 
 
-def plain(value, *, target="slack", multiline=False):
+def unlinked_text(value):
     value = "" if value is None else str(value)
     # Preserve ordinary word boundaries, including tabs and line breaks in verified quotes.
     value = "".join(
@@ -55,8 +61,11 @@ def plain(value, *, target="slack", multiline=False):
     value = MAILTO.sub("mailto∶", value)
     value = EMAIL.sub(r"\1＠\2", value)
     value = WWW.sub("www․", value)
-    value = DOMAIN.sub(lambda match: match[0].replace(".", "․"), value)
-    value = value.translate(NEUTRALIZE)
+    return DOMAIN.sub(lambda match: match[0].replace(".", "․"), value)
+
+
+def plain(value, *, target="slack", multiline=False):
+    value = unlinked_text(value).translate(NEUTRALIZE)
     if not multiline:
         value = " ".join(value.split())
     if target == "slack":
@@ -282,8 +291,6 @@ def summary(state, drift=None):
 
 
 ORCA_EVIDENCE_LIMIT = 11_500
-SLACK_THREAD_LIMIT = 3_850
-MAX_SLACK_THREAD_CHUNKS = 5
 TRUNCATED = "… [truncated; see local state]"
 JS_WHITESPACE = "\t\n\v\f\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
@@ -439,10 +446,13 @@ class Proof:
     start: int
     end: int
 
-    def render(self, hash_length):
+    def validate(self):
         if (not FILE_ID.fullmatch(self.identifier) or not SHA256.fullmatch(self.digest)
                 or type(self.start) is not int or type(self.end) is not int or not 0 <= self.start < self.end):
             raise ValueError("Invalid transcript proof")
+
+    def render(self, hash_length):
+        self.validate()
         return f"`{self.identifier}`, chars {self.start}..{self.end}, `sha256:{self.digest[:hash_length]}`"
 
 
@@ -609,9 +619,9 @@ class EvidenceModel:
     sections: dict
     notes: dict = field(default_factory=dict)
 
-    def pack(self, target):
-        direct = target == "slack"
-        limit, cap = (SLACK_THREAD_LIMIT, 3400) if direct else (ORCA_EVIDENCE_LIMIT, 4000)
+    def pack(self):
+        target = "markdown"
+        limit, cap = ORCA_EVIDENCE_LIMIT, 4000
         candidates = [(category, row) for category in HEADINGS for row in self.sections.get(category, ())]
         totals = Counter(category for category, row in candidates)
 
@@ -631,21 +641,19 @@ class EvidenceModel:
             return heading
 
         def layout(entries):
-            chunks, current, previous = [], "", None
+            parts = []
+            previous = None
             for category, text in entries:
-                heading = section_heading(category)
-                separator = "\n\n" if current else ""
-                addition = separator + heading + "\n" + text if previous != category else "\n" + text
-                if size(current + addition) + reserve > limit:
-                    if not direct or not current or len(chunks) + 1 == MAX_SLACK_THREAD_CHUNKS:
-                        return None
-                    chunks.append(current)
-                    current, addition = "", heading + "\n" + text
-                if size(current + addition) + reserve > limit:
-                    return None
-                current += addition
+                if previous != category:
+                    if parts:
+                        parts.append("")
+                    parts.append(section_heading(category))
+                parts.append(text)
                 previous = category
-            return chunks + ([current] if current else [])
+            content = "\n".join(parts)
+            if size(content) + reserve > limit:
+                return None
+            return [content] if content else []
 
         def finish(chunks, entries):
             retained = Counter(category for category, _ in entries)
@@ -658,24 +666,14 @@ class EvidenceModel:
                     chunks = [tail]
             return PackedEvidence(tuple(chunks), retained, omitted)
 
-        def formatted(rows, hash_length=64, *, prefix_only=False):
+        def formatted(rows, hash_length=64):
             entries = []
             for category, row in rows:
                 item_cap = min(cap, limit - reserve - size(section_heading(category)) - 1)
                 text = row.bounded(target, item_cap, size, hash_length)
                 if text:
                     entries.append((category, text))
-                elif prefix_only:
-                    break
             return entries
-
-        if direct:
-            retained = []
-            for entry in formatted(candidates, prefix_only=True):
-                if layout([*retained, entry]) is None:
-                    break
-                retained.append(entry)
-            return finish(layout(retained), retained)
 
         hash_length = 64
         entries = formatted(candidates)
@@ -707,11 +705,7 @@ class EvidenceModel:
 
 
 def render_evidence_markdown(evidence):
-    return evidence.pack("markdown")
-
-
-def render_evidence_slack(evidence):
-    return evidence.pack("slack")
+    return evidence.pack()
 
 
 def select_rows(rows, target, count_limit, char_limit):
@@ -792,8 +786,9 @@ def board_text(state, pending, project_number):
             + (f" · {pending} pending" if pending else ""))
 
 
-def build_card(model, target):
+def build_card(model):
     """Pack evidence before emitting any text that describes what the thread contains."""
+    target = "markdown"
     state, config = model.snapshot, model.config
     active, outside, done, blockers, actions, secondary, findings, owners = model.sections()
     heading = bold("Outside active gates (flagged)", target) + "\n"
@@ -814,7 +809,7 @@ def build_card(model, target):
         "drift": [proof for _, _, proof in findings], "decisions": blockers[len(decisions_text):],
         "done_epics": done, "unmapped_owners": owners,
     }, {"decisions": f"{other} other scoped open", "unmapped_owners": f"{len(state['unmapped_prs'])} PRs"})
-    packed = render_evidence_markdown(evidence) if target == "markdown" else render_evidence_slack(evidence)
+    packed = render_evidence_markdown(evidence)
 
     degradation = hygiene_degradation_reasons(state)
     decisions_enabled = config.decisions.get("enabled")
@@ -883,35 +878,9 @@ def build_card(model, target):
 
 
 def render_orca_card(model):
-    card, packed = build_card(model, "markdown")
+    card, packed = build_card(model)
     validate_orca_card(card)
     return card, packed
-
-
-def render_slack_blocks(model):
-    card, packed = build_card(model, "slack")
-    validate_orca_card(card)
-
-    def mrkdwn(value):
-        return {"type": "mrkdwn", "text": value, "verbatim": True}
-
-    blocks = [{"type": "header", "text": {"type": "plain_text", "text": card["title"]}},
-              {"type": "context", "elements": [mrkdwn(card["subtitle"])]}]
-    for block in card["blocks"]:
-        match block["type"]:
-            case "divider":
-                blocks.append(block)
-            case "text":
-                blocks.append({"type": "section", "text": mrkdwn(block["text"])})
-            case "fields":
-                blocks.append({"type": "section", "fields": [
-                    mrkdwn(f"*{html.escape(pair['label'], quote=False)}*\n{pair['value']}") for pair in block["fields"]]})
-            case "links":
-                links = " · ".join(TrustedLink(pair["url"], pair["label"]).render("slack") for pair in block["links"])
-                blocks.append({"type": "section", "text": mrkdwn(links)})
-    payload = {"text": html.escape(card["title"], quote=False) + "\n" + card["subtitle"], "blocks": blocks, "parse": "none",
-               "link_names": False, "unfurl_links": False, "unfurl_media": False}
-    return payload, packed
 
 
 # The preview formats only the inline syntax emitted by the digest.
@@ -985,3 +954,384 @@ def render_preview_html(card, evidence):
         f'<details><summary>Raw evidence Markdown</summary><pre><code>{html.escape(evidence, quote=True)}</code>'
         '</pre></details></body></html>\n'
     )
+
+
+def mrkdwn(value):
+    return {"type": "mrkdwn", "text": value, "verbatim": True}
+
+
+def slack_section(text):
+    return {"type": "section", "text": mrkdwn(text)}
+
+
+def slack_context(text):
+    return {"type": "context", "elements": [mrkdwn(text)]}
+
+
+def slack_disclosure(title, children, empty):
+    return {"type": "container", "width": "standard", "title": {"type": "plain_text", "text": title},
+            "is_collapsible": True, "default_collapsed": True,
+            "child_blocks": children or [slack_section(empty)]}
+
+
+def native_prose(value, maximum=250):
+    return Row((Prose(value),)).bounded("slack", maximum, len) or ""
+
+
+def date_label(value):
+    day = timestamp(f"{value}T00:00:00Z")[0]
+    return f"{day:%b} {day.day}"
+
+
+def gate_name(gate, release):
+    name = gate["name"].removeprefix(f"{release} ")
+    if gate["target_date"]:
+        name = name.removesuffix(f" ({date_label(gate['target_date'])})")
+    return name
+
+
+def gate_completed_delta(state, config):
+    delta = state.get("delta", {})
+    comparable = delta.get("compared_fields", {})
+    changes = Counter()
+    if not (delta.get("baseline_generated_at") and comparable.get("gate") and comparable.get("status")):
+        return changes
+    done = set(config.status_mapping["done"])
+    for epic in state["epics"]:
+        prior = delta["epic_changes"].get(epic["key"])
+        if not prior:
+            continue
+        if prior.get("status", {}).get("before", epic["status"]) in done:
+            changes[prior.get("gate", {}).get("before", epic["gate"])] -= 1
+        if epic["status"] in done:
+            changes[epic["gate"]] += 1
+    return changes
+
+
+def gate_table(state, config, gates):
+    release = state["active_release"]
+    changes = gate_completed_delta(state, config)
+    rows = [[f"{release} gate", "Epics done", "Target"]]
+    for gate in gates:
+        completed, total = count(gate["epics_done"]), count(gate["epics_total"])
+        progress = f"{completed} of {total}"
+        if change := changes[gate["name"]]:
+            progress += f" ({change:+d} since prior snapshot)"
+        target = date_label(gate["target_date"]) if gate["target_date"] else "Date unset"
+        days = gate["days_to_gate"]
+        if type(days) is int and days < 0 and completed < total:
+            target += f" · {-days}d overdue"
+        rows.append([gate_name(gate, release), progress, target])
+    return {"type": "table", "column_settings": [{"is_wrapped": True}, {"align": "right"}, {"is_wrapped": True}],
+            "rows": [[{"type": "raw_text", "text": plain(cell, target="plain")} for cell in row] for row in rows]}
+
+
+def matches_gate(finding, gate, release, epics):
+    if epic_key := finding.get("epic_key"):
+        return epic_key in epics and epics[epic_key]["gate"] == gate["name"]
+    if not gate["target_date"]:
+        return False
+    summary = finding["summary"].casefold()
+    return (date_label(gate["target_date"]).casefold() in summary
+            and gate_name(gate, release).casefold() in summary)
+
+
+def finding_subject(finding, epics):
+    if (key := finding.get("epic_key")) in epics:
+        return epics[key]["title"]
+    summary = finding["summary"]
+    if match := re.search(r"\bDIP [0-9]{1,6}\b", summary, re.I):
+        return match[0].upper()
+    if re.search(r"\bdevnet\b", summary, re.I):
+        return "Devnet testing"
+    return "Roadmap observation"
+
+
+def linked_epic(epic, repo, *, numbered=False):
+    title = clip(epic["title"], 96)
+    issue = issue_link(repo, epic["issue_number"])
+    if issue is None:
+        return plain(title)
+    return issue.render("slack", f"#{epic['issue_number']}  {title}" if numbered else title)
+
+
+def native_blockers(model, epics):
+    state, config = model.snapshot, model.config
+    register = state.get("decisions", {})
+    healthy = (register.get("available") is True and register.get("anchors_available") is True
+               and not register.get("error") and state.get("active_release_pr_classification_complete") is not False)
+    origin = config.decisions.get("base_url", DECISIONS_ORIGIN)
+    if not healthy or origin not in trusted_origins(os.environ):
+        return slack_context("Blocking decisions · Register status unavailable"), [], None
+    blockers = [item for item in register.get("items", ()) if item.get("blocks_active_gate") is True
+                and DECISION_ID.fullmatch(item["id"])]
+    if not blockers:
+        return slack_context("Blocking decisions · 0 verified blockers"), [], None
+    rows, links = [], []
+    for item in sorted(blockers, key=DECISION_SORT_KEY):
+        link = decision_link(origin, item["id"])
+        links.append(link)
+        references_ = [issue_link(config.github["primary_repo"], epics[key]["issue_number"])
+                       for key in item.get("epic_keys", ()) if key in epics]
+        references_ += [pr_reference(key) for key in item.get("pr_keys", ())]
+        anchor = next((ref for ref in references_ if ref is not None), None)
+        row = f"{link.render('slack')} · {native_prose(item['question'], 240)}"
+        if anchor:
+            row += f" · {anchor.render('slack')}"
+        rows.append(row)
+    return slack_context(f"Blocking decisions · {rows[0]}"), [slack_section(row) for row in rows[1:]], links[0]
+
+
+def transcript_link(citation, active_files):
+    identifier = citation["transcript_file_id"]
+    if doc := drive_doc_link(identifier, active_files):
+        return doc
+    if identifier in active_files and DRIVE_FOLDER_SHAPE.fullmatch(identifier):
+        return TrustedLink(f"https://drive.google.com/file/d/{identifier}/view", "Transcript")
+    return None
+
+
+def transcript_placement(citation, active_files, label="Transcript"):
+    link = transcript_link(citation, active_files)
+    return link.render("slack", label) if link else f"`{citation['transcript_file_id']}`"
+
+
+def native_finding(finding, model, epics):
+    title = native_prose(finding_subject(finding, epics), 75)
+    caption = f"*{title}* · {DRIFT_LABELS[finding['classification']]}"
+    summary = f"{caption}\n{plain(finding['summary'])}"
+    action = f"*Next* · {plain(finding['recommended_action'])}"
+    body = f"{summary}\n{action}"
+    blocks = [slack_section(body)] if len(body) <= MAX_SECTION_CHARS else [
+        slack_section(summary), slack_section(action)]
+    lines = []
+
+    def flush():
+        if lines:
+            blocks.append(slack_context("\n".join(lines)))
+            lines.clear()
+
+    excerpts = 0
+    for citation in finding["citations"]:
+        if citation["type"] == "transcript":
+            excerpts += 1
+            proof = Proof(citation["transcript_file_id"], citation["transcript_sha256"],
+                          citation["start_char"], citation["end_char"])
+            proof.validate()
+            source = transcript_placement(citation, model.active_files)
+            metadata = f"— {plain(citation['speaker'])} · {source} · chars {proof.start}–{proof.end} · {proof.digest}"
+            quote = citation["quote"]
+            line = f"“{plain(quote, multiline=True)}” {metadata}"
+            if len(line) > MAX_SECTION_CHARS:
+                # A plain-text object preserves the entire quotation when entity escaping expands it.
+                flush()
+                blocks.append({"type": "context", "elements": [
+                    {"type": "plain_text", "text": f"“{unlinked_text(quote)}”"}, mrkdwn(metadata)]})
+                continue
+        else:
+            link = pr_reference(citation["pr_key"])
+            if link is None:
+                raise ValueError("Invalid verified PR reference")
+            age = citation["age_hours"]
+            line = f"{link.render('slack')} · {plain(citation['stage'] or 'unknown')}"
+            if age is not None:
+                line += f" · {count(age)}h"
+        if len("\n".join([*lines, line])) > MAX_SECTION_CHARS:
+            flush()
+        lines.append(line)
+    flush()
+    return blocks, excerpts
+
+
+def native_message(text, blocks):
+    return {"text": text, "blocks": blocks, **MESSAGE_OPTIONS}
+
+
+def native_replies(model, findings, epics, extra, project):
+    def reply(blocks, findings_count, excerpts):
+        findings_unit = "finding" if findings_count == 1 else "findings"
+        excerpts_unit = "excerpt" if excerpts == 1 else "excerpts"
+        text = (f"{findings_count} verified roadmap {findings_unit}, including {excerpts} meeting {excerpts_unit}."
+                if findings_count else "Additional roadmap details.")
+        return native_message(f"{text} {project.url}", blocks)
+
+    groups = [(*native_finding(finding, model, epics), 1) for finding in findings]
+    groups += [([block], 0, 0) for block in extra]
+    messages, blocks = [], []
+    findings_count = excerpts_count = 0
+    for more, excerpts, n in groups:
+        candidate = reply(blocks + more, findings_count + n, excerpts_count + excerpts)
+        try:
+            validate_message(candidate)
+        except InvalidBlocks:
+            if not blocks:
+                raise
+            messages.append(reply(blocks, findings_count, excerpts_count))
+            blocks, findings_count, excerpts_count = [], 0, 0
+            validate_message(reply(more, n, excerpts))
+        blocks.extend(more)
+        findings_count += n
+        excerpts_count += excerpts
+    if blocks:
+        messages.append(reply(blocks, findings_count, excerpts_count))
+    return messages
+
+
+def next_gate_action(focus, gate, actions, active_keys, project, decision_step=None):
+    roadmap = project.render("slack", "roadmap")
+    if focus:
+        if gate and gate["target_date"] and (match := re.search(
+                r"\bpending ([^.!?\n]{1,120}? approval)(?=[.!?]|$)", focus["summary"], re.I)):
+            approval = plain(match[1])
+            return f"Confirm {approval} before updating the {date_label(gate['target_date'])} target on the {roadmap}."
+        return f"{native_prose(focus['recommended_action'])} · {roadmap}"
+    if decision_step:
+        return f"Resolve the active release dependency in {decision_step.render('slack')}."
+    for action in actions:
+        if action["kind"] in {"late_blocking_pr", "merge_ready", "open_decision"} and action["epic_key"] in active_keys:
+            return f"{native_prose(action['summary']).rstrip('.')} on the {roadmap}."
+    return f"Review the next incomplete release gate on the {roadmap}."
+
+
+def standup_blocks(model, findings, focus, epics):
+    documents = [(finding, citation) for finding in findings for citation in finding["citations"]
+                 if citation["type"] == "transcript" and transcript_link(citation, model.active_files) is not None]
+    if not documents:
+        return "What changed in meetings", []
+
+    def recorded(citation):
+        entry = model.active_files[citation["transcript_file_id"]]
+        match = re.search(r"\b[0-9]{4}[/\-][0-9]{2}[/\-][0-9]{2}\b", entry.get("name") or "")
+        if match:
+            date = match[0].replace("/", "-")
+            if valid_timestamp(f"{date}T00:00:00Z"):
+                return date
+        return (valid_timestamp(entry.get("modified_time")) or "")[:10]
+
+    chosen = [(finding, cite) for finding, cite in documents if finding is focus] or documents
+    highlight, excerpt = max(chosen, key=lambda pair: recorded(pair[1]))
+    day = recorded(excerpt)
+    date = date_label(day) if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day) else ""
+    doc_label = f"{date} standup" if date else "Transcript"
+    title = f"What changed in the {date} standup" if date else "What changed in meetings"
+    blocks = [slack_section(f"*{native_prose(finding_subject(highlight, epics), 96)}* · "
+                            f"{native_prose(highlight['summary'])}"),
+              slack_context(f"“{native_prose(excerpt['quote'], 260)}” — {plain(excerpt['speaker'])}"
+                            f" · {transcript_placement(excerpt, model.active_files, doc_label)}")]
+    other = next(((finding, cite) for finding, cite in documents if finding is not highlight
+                  and finding["classification"] == "blocked" and recorded(cite) == day), None)
+    if other:
+        finding, citation = other
+        blocks.append(slack_section(f"*{native_prose(finding_subject(finding, epics), 96)}* · "
+                                    f"{native_prose(finding['recommended_action'])} "
+                                    f"{transcript_placement(citation, model.active_files, 'Meeting notes')}"))
+    return title, blocks
+
+
+def render_slack_blocks(model):
+    """Render the native parent and complete, unbound evidence replies."""
+    state, config = model.snapshot, model.config
+    repo = config.github["primary_repo"]
+    release = state["active_release"]
+    gates = [gate for gate in state["gates"] if gate["name"] in state["active_gates"]]
+    project = project_link(config.github["org"], config.github["project_number"])
+    hygiene = hygiene_link(config.pr_hygiene["dashboard_url"])
+    epics = {epic["key"]: epic for epic in state["epics"]}
+    open_epics = [epic for epic in epics.values() if status_category(config, epic) not in {"done", "ignored"}]
+    active = [epic for epic in open_epics if epic["gate"] in state["active_gates"]]
+    overdue_gates = sorted(
+        (gate for gate in gates if type(gate["days_to_gate"]) is int and gate["days_to_gate"] < 0
+         and gate["epics_done"] < gate["epics_total"]),
+        key=lambda gate: gate["days_to_gate"],
+    )
+    overdue_names = {gate["name"] for gate in overdue_gates}
+    overdue = [epic for epic in active if epic["gate"] in overdue_names]
+    findings = model.drift[0] if model.drift else ()
+    focus = focus_gate = None
+    for gate in [*overdue_gates, *(gate for gate in gates if gate not in overdue_gates)]:
+        if gate["epics_done"] >= gate["epics_total"]:
+            continue
+        candidates = [finding for finding in findings if finding["classification"] in {"blocked", "slipping", "scope_shift"}
+                      and matches_gate(finding, gate, release, epics)]
+        if candidates:
+            focus_gate = gate
+            focus = min(candidates, key=lambda finding: ("blocked", "slipping", "scope_shift").index(finding["classification"]))
+            break
+
+    finding_by_epic = {finding["epic_key"]: finding for finding in reversed(findings) if finding.get("epic_key")}
+    actions = state["recommended_actions"] if not hygiene_degradation_reasons(state) else ()
+    action_by_epic = {action["epic_key"]: action["summary"] for action in reversed(actions) if action["epic_key"]}
+
+    def next_for(epic, fallback):
+        finding = finding_by_epic.get(epic["key"])
+        return native_prose(finding["recommended_action"] if finding else action_by_epic.get(epic["key"], fallback))
+
+    undated = {gate["name"] for gate in gates if gate["target_date"] is None}
+    risks = [epic for epic in active if epic.get("derived_health") in {"At Risk", "Blocked"}
+             or epic.get("health") in {"At Risk", "Blocked"}]
+    risk = min(risks, key=lambda epic: (epic["gate"] not in undated, epic["gate"] in overdue_names), default=None)
+    risk_text = ("*Release risk* · " + (
+        f"{linked_epic(risk, repo)} · {plain(risk['status'] or 'Status unset')}. "
+        f"{next_for(risk, 'Confirm the release decision and owner.')}" if risk else
+        "Review current release dependencies on the roadmap."))
+    decisions, more_decisions, followup = native_blockers(model, epics)
+    next_action = next_gate_action(focus, focus_gate, actions, {epic["key"] for epic in active}, project, followup)
+
+    overdue_blocks = [slack_section(f"{linked_epic(epic, repo, numbered=True)} · "
+                                   f"{plain(epic['status'] or 'Status unset')}\n"
+                                   f"{next_for(epic, 'Confirm readiness before resetting the gate target.')}")
+                      for epic in overdue]
+    later = [epic for epic in open_epics if epic["release"] != release
+             and epic.get("derived_health") in {"At Risk", "Blocked"}]
+    later_blocks = []
+    for epic in later:
+        step = next_for(epic, "Confirm an owner and the next review date.")
+        pr = next((link for item in epic["linked_prs"] if (link := pr_reference(item["key"]))), None)
+        later_blocks.append(slack_section(f"{linked_epic(epic, repo, numbered=True)} · {step}"
+                                          + (f" {pr.render('slack')}" if pr else "")))
+    standup_title, meeting_blocks = standup_blocks(model, findings, focus, epics)
+
+    linked, unmapped = in_scope_prs(state)
+    pending = max(count(state["pr_hygiene"].get("missing_prs_count", 0)),
+                  count(state.get("board_freshness", {}).get("pending_hygiene_prs_count", 0)))
+    stale = sum(epic["health"] == "On Track" for epic in overdue)
+    if stale == len(overdue) == 2:
+        divergence = "Both overdue epics still say On Track. "
+    elif stale:
+        divergence = f"{stale} overdue epic{'s' if stale != 1 else ''} still marked On Track. "
+    else:
+        divergence = ""
+    if hygiene_degradation_reasons(state):
+        divergence += "PR Hygiene incomplete. "
+    coverage = f"{len(linked)} of {len(linked) + len(unmapped)} in-scope PRs linked; {pending} await PR Hygiene."
+    team = plain(config.display_name)
+    table = gate_table(state, config, gates)
+    blocks = [slack_section(f"*{team} roadmap · {plain(release)}*"),
+              slack_section(f"*Best next action*\n{next_action}"), table,
+              slack_section(risk_text), decisions]
+    if more_decisions:
+        blocks.append(slack_disclosure(f"{len(more_decisions)} more blocking decisions", more_decisions[:10], ""))
+    testing = (len(overdue_gates) == 1 and "testing" in gate_name(overdue_gates[0], release).casefold())
+    overdue_title = f"{len(overdue)} overdue{' testing' if testing else ''} epic{'s' if len(overdue) != 1 else ''}"
+    later_title = f"{len(later)} at-risk epic{'s' if len(later) != 1 else ''} beyond {release}"
+    blocks.extend([
+        slack_disclosure(overdue_title, overdue_blocks[:10], "No active-gate epics are overdue."),
+        slack_disclosure(standup_title, meeting_blocks, "No verified meeting changes to display."),
+        slack_disclosure(plain(later_title, target="plain"), later_blocks[:10],
+                         "No at-risk or blocked epics beyond the active release."),
+        slack_context(f"*Board freshness* · {divergence}{coverage}"),
+        slack_section(f"{project.render('slack', 'Open roadmap')}   ·   {hygiene.render('slack')}"),
+    ])
+    overflow = more_decisions[10:] + overdue_blocks[10:] + later_blocks[10:]
+    replies = native_replies(model, findings, epics, overflow, project)
+    pointer = (f"In thread · {len(findings)} verified findings and their sources" if findings else
+               "In thread · Additional roadmap details" if replies else "No verified findings to thread.")
+    blocks.append(slack_context(pointer))
+    gate_summary = ". ".join(f"{label['text']}: {progress['text']} done, {target['text']}"
+                             for label, progress, target in table["rows"][1:])
+    day = date_label(state["generated_at"][:10])
+    fallback = (f"{team} roadmap · {day} · {plain(release)}. {next_action} {html.escape(gate_summary, quote=False)}. "
+                f"{risk_text} {decisions['elements'][0]['text']}. {coverage} {project.url}")
+    parent = native_message(fallback, blocks)
+    validate_message(parent, parent=True)
+    return parent, replies
