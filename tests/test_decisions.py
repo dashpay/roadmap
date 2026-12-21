@@ -127,6 +127,14 @@ def test_missing_visibility_and_unavailable_anchors(monkeypatch):
     assert result["available"] and not result["anchors_available"] and "remote sentinel" not in str(result)
 
 
+@pytest.mark.parametrize("missing", ["categories", "uncategorized"])
+def test_roadmap_requires_both_epic_collections(missing):
+    roadmap = fixture("http")["roadmap"] | {"uncategorizedRollup": {}, "lastGrouping": None}
+    del roadmap[missing]
+    with pytest.raises(decisions.InvalidResponse):
+        decisions.parse_anchors(roadmap, {})
+
+
 def test_disabled_unconfigured_and_untrusted_do_no_io(monkeypatch):
     build, request = serve(monkeypatch)
     run = Mock(side_effect=AssertionError("subprocess forbidden"))

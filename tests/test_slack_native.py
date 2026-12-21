@@ -1,9 +1,10 @@
 import json
 
 import pytest
+from test_decisions import SETTINGS, TOKEN, serve
 from test_sync_digest import drift_fixture
 
-from dash_roadmap import cli, digest, slack
+from dash_roadmap import cli, decisions, digest, slack
 
 
 def section(text="x"):
@@ -150,6 +151,39 @@ def test_healthy_decisions_get_a_lead_and_a_counted_disclosure(platform, state):
         parent, _ = digest.render_slack_blocks(model)
         label = "0 verified blockers" if complete else "Register status unavailable"
         assert label in flatten_text(parent["blocks"][4])
+
+
+def test_roadmap_metadata_preserves_verified_blockers(monkeypatch, platform, state):
+    model = sample_model(platform, state)
+    epics = model.snapshot["epics"]
+    epics[2]["issue_number"] = 7014
+    shared = {"visibility": "team", "status": {"state": "needsYou"}}
+    page = {"items": [
+        {"level": "medium", "decision": shared | {"id": "D-49", "question": "Choose a fee."}},
+        {"level": "high", "decision": shared | {"id": "D-50", "question": "Approve the PR.", "links": [
+            {"direction": "blocks", "target": {"kind": "pullRequest", "repo": "dashpay/platform", "number": 100}},
+        ]}},
+    ], "nextCursor": None}
+    roadmap = {"categories": [], "uncategorized": [{
+        "epic": {"anchor": {"repo": "dashpay/platform", "number": 7014}},
+        "inTheWay": {"decisions": ["D-49"]},
+    }], "uncategorizedRollup": {}, "lastGrouping": None}
+    serve(monkeypatch, page, roadmap)
+    result = decisions.read_decisions(SETTINGS, environ=TOKEN)
+    model.snapshot["decisions"] = decisions.scope_decisions(result, platform, epics, {"dashpay/platform#100"})
+
+    parent, _ = digest.render_slack_blocks(model)
+    lead = flatten_text(parent["blocks"][4])
+    assert "Blocking decisions" in lead and "|D-50>" in lead and "/pull/100|" in lead
+    assert "|D-49>" not in lead and "Register status unavailable" not in flatten_text(parent)
+    more = parent["blocks"][5]
+    assert more["type"] == "container" and more["is_collapsible"] and more["default_collapsed"]
+    assert more["title"]["text"] == "1 more blocking decision"
+    assert "|D-49>" in flatten_text(more["child_blocks"]) and "/issues/7014|" in flatten_text(more["child_blocks"])
+    assert result["available"] and result["anchors_available"]
+    assert {item["id"]: item.get("anchors") for item in result["items"]} == {
+        "D-49": [("dashpay/platform", 7014)], "D-50": None,
+    }
 
 
 @pytest.mark.parametrize("complete", [False, None], ids=["incomplete", "missing"])

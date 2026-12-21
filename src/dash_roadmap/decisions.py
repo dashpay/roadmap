@@ -399,7 +399,7 @@ def read_pages(client, origin, deadline):
 
 def parse_anchors(payload, approved):
     root = mapping(payload)
-    if root.keys() != {"categories", "uncategorized"}:
+    if not {"categories", "uncategorized"} <= root.keys():
         raise InvalidResponse
     epics = list(sequence(root["uncategorized"]))
     for category in sequence(root["categories"]):
