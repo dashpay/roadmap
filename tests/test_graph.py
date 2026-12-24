@@ -24,7 +24,7 @@ from graph_fixture import (
 )
 from test_register import read
 
-from dash_roadmap import graph, sync
+from dash_roadmap import actions, graph, sync
 from dash_roadmap.bootstrap import milestone_actions
 from dash_roadmap.cli import sync_summary
 from dash_roadmap.config import ConfigError, validate_releases
@@ -519,7 +519,7 @@ def drift_and_digest(state, cfg):
     return report, state.read_bytes("drift-report.json"), digest
 
 
-@pytest.mark.parametrize("v2", ["success", "bad endpoint", "builder raises", "unencodable"])
+@pytest.mark.parametrize("v2", ["success", "bad endpoint", "builder raises", "ranking raises", "unencodable"])
 def test_v1_end_to_end_isolation(monkeypatch, tmp_path, v2):
     reference = StateGuard(tmp_path / "reference", "platform")
     actual = StateGuard(tmp_path / "actual", "platform")
@@ -531,14 +531,20 @@ def test_v1_end_to_end_isolation(monkeypatch, tmp_path, v2):
     run_sync(monkeypatch, actual, data, NOW - timedelta(hours=1))
     path = f"graph-history/{NOW.date()}.json"
     before = actual.read_json(path)
+    build_graph = sync.build_graph
 
     def broken_builder(*args, **kwargs):
         if v2 == "builder raises":
             raise RuntimeError("Synthetic failure")
-        return {"unencodable": "\ud800"}
+        return build_graph(*args, **kwargs) | {"unencodable": "\ud800"}
 
     if v2 in {"builder raises", "unencodable"}:
         monkeypatch.setattr(sync, "build_graph", broken_builder)
+    if v2 == "ranking raises":
+        def broken_candidates(*args):
+            raise RuntimeError("Synthetic ranking failure")
+
+        monkeypatch.setattr(actions, "candidates", broken_candidates)
     if v2 == "bad endpoint":
         data["questions"] = {}
     actual_result, _ = run_sync(monkeypatch, actual, data)
@@ -557,10 +563,14 @@ def test_v1_end_to_end_isolation(monkeypatch, tmp_path, v2):
     assert {k: v for k, v in counts.items() if not k.startswith("graph_") and k != "register_available"} == {
         k: v for k, v in prior_counts.items() if not k.startswith("graph_") and k != "register_available"
     }
-    if v2 in {"builder raises", "unencodable"}:
+    if v2 in {"builder raises", "ranking raises", "unencodable"}:
         assert graph_data["error"] == "graph_invalid"
-        assert actual.read_json(path)["baseline"] == before["baseline"]
-        assert actual.read_json(path)["last_ok_at"] == before["last_ok_at"]
+        archived = actual.read_json(path)
+        assert archived["baseline"] == before["baseline"]
+        assert archived["last_ok_at"] == before["last_ok_at"]
+        assert archived["days"]["values"] == before["days"]["values"] == graph_data["action_days"]
+        assert before["days"]["values"]
+        assert [actual_result[key] for key in ("actions_p0", "actions_p1", "actions_p2")] == [0, 0, 0]
         assert counts["graph_epics"] == counts["graph_prs"] == counts["graph_linked_prs"] == 0
         assert counts["register_available"] is False
     else:

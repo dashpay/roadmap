@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 from .config import LOGIN
 from .graph import ITEM_MAPS, available
-from .pr_hygiene import age_hours, nanoseconds
+from .pr_hygiene import nanoseconds
 
 LATE = {"late", "very-late"}
 IDLE_LIMIT = timedelta(days=14)
@@ -155,14 +155,14 @@ def _register_actions(graph, canonical, lead):
                               ("level", "irreversible", "picks_agree", "frees_prs", "frees_issues", "frees_next_steps"))
                 facts += (("last_item", bool(last_item)),)
                 leverage = node["frees_prs"] + node["frees_issues"] + node["frees_next_steps"] + last_item
-                age = age_hours(graph["generated_at"], node["created_at"])
+                age = stage_age(graph["generated_at"], node["created_at"])
             elif kind == "answer":
                 actors = (_actor(canonical, node["waits_on"], lead),)
                 severity = 2 if node["overdue"] else 1
                 refs = _open_targets(graph, node["blocks"], open_anchors)
                 facts = (("overdue", node["overdue"]),)
                 leverage = max(1, len(refs))
-                age = age_hours(graph["generated_at"], node["created_at"])
+                age = stage_age(graph["generated_at"], node["created_at"])
             else:
                 if node["due"] is None:
                     continue
@@ -418,7 +418,7 @@ def rank(graph, attach=None) -> list[Action]:
 
 def action_day(action, days):
     """Return the displayable day count shared by every member of a row."""
-    if action.cls >= 2 or action.inferred or action.kind == "follow-up":
+    if action.inferred or action.kind == "follow-up":
         return None
     count = min(days.get(row.action_id, 0) for row in action.members or (action,))
     return count if count >= 2 else None

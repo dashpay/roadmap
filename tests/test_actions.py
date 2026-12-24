@@ -212,6 +212,18 @@ def test_unknown_stage_age_keeps_review(sample, since):
     assert indexed(actions.prebatch(sample))[f"review:{key(801)}"].age_hours is None
 
 
+def test_future_register_creation_times_have_no_age(monkeypatch):
+    future = isoformat(NOW + timedelta(seconds=1))
+    choose = decision(1)
+    choose["decision"]["createdAt"] = future
+    ask = question(target(901))
+    ask["question"]["createdAt"] = future
+    data = payloads(epics=[epic(111, holds=["D-1"], items=[item(901)])], decisions=[choose], questions=[ask])
+    rows = indexed(actions.prebatch(graph.effective(build(monkeypatch, data), NOW)))
+    assert rows["decide:D-1"].age_hours is None
+    assert rows["answer:Q-21"].age_hours is None
+
+
 def test_suppression_only_for_fully_replaced_reviews(sample):
     def ask(area, *logins):
         return {"area": area, "approvers": list(logins)}
@@ -271,6 +283,16 @@ def test_batch_threshold_epic_split_remainder_and_maxima():
     assert actions.action_day(primary, {m.action_id: n for m, n in zip(primary.members, (4, 2, 3))}) == 2
     assert actions.action_day(primary, {"decide:D-1": 4, "decide:D-3": 2}) is None
     assert actions.action_day(primary, {"decide:D-1": 4, "decide:D-3": 1, "decide:D-2": 2}) is None
+
+
+def test_action_day_displays_retained_p2_count_and_excludes_signal_rows():
+    decision_row = Action("decide", "D-1", ("dev-a",), 2, 1, 0)
+    follow_up = Action("follow-up", "signal:sample", ("dev-a",), 2, 1, 0)
+    inferred_track = Action("track", "signal:sample", ("dev-a",), 1, 1, 1, inferred=True)
+    assert actions.action_day(decision_row, {decision_row.action_id: 2}) == 2
+    assert actions.action_day(decision_row, {decision_row.action_id: 1}) is None
+    assert actions.action_day(follow_up, {follow_up.action_id: 2}) is None
+    assert actions.action_day(inferred_track, {inferred_track.action_id: 2}) is None
 
 
 def test_unknown_authors_and_busiest_ties(sample):

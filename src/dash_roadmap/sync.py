@@ -549,6 +549,7 @@ def graph_section(config, live_prs, hygiene, snapshot, now):
     try:
         register = read_register(config.decisions, now=now)
         graph = build_graph(config, register, live_prs, hygiene, snapshot, now)
+        rank(effective(graph, now))
         ensure_serializable(graph)
     except Exception:
         return failed_graph(config, now, "graph_invalid")
