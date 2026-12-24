@@ -2,7 +2,10 @@ from datetime import timedelta
 from unittest.mock import Mock
 
 import pytest
+from graph_fixture import NOW, live, payloads
+from test_cutover import sources
 
+from dash_roadmap import sync
 from dash_roadmap.state_guard import UnsafeStatePathError
 from dash_roadmap.sync import read_saved_snapshot
 
@@ -15,6 +18,35 @@ def test_read_saved_snapshot_treats_decode_errors_as_absent_and_propagates_unsaf
         read_saved_snapshot(state, "roadmap-state.json")
     assert exc_info.value is unsafe
     assert read_saved_snapshot(state, "roadmap-state.json") is None
+
+
+def test_sync_does_not_pin_reader_time_before_github_finishes(state, monkeypatch):
+    cfg, client, hygiene = sources(monkeypatch, count=1)
+    reader = Mock(return_value=hygiene)
+    sync.sync(cfg, state, client, hygiene_reader=reader)
+    reader.assert_called_once_with(cfg.pr_hygiene, cfg.repos, now=None)
+
+
+def test_sync_classifies_milestone_when_release_omits_branches(state, monkeypatch):
+    cfg, client, hygiene = sources(monkeypatch, count=2, data=payloads())
+    cfg.releases[cfg.active_release].pop("branches")
+    client.open_prs = lambda repo: [live(1, milestone="v5.2.0"), live(2)]
+    result = sync.sync(cfg, state, client, now=NOW, hygiene_reader=Mock(return_value=hygiene))
+    assert result["status"] == "complete" and result["release_prs"] == 1
+    graph = state.read_json(sync.SNAPSHOT)["graph"]
+    assert [pr["number"] for pr in graph["prs"].values() if pr["in_release"]] == [1]
+
+
+def test_sync_refuses_to_replace_equal_or_newer_snapshot(state, monkeypatch):
+    cfg, client, hygiene = sources(monkeypatch, count=1, data=payloads())
+    reader = Mock(return_value=hygiene)
+    sync.sync(cfg, state, client, now=NOW, hygiene_reader=reader)
+    archive_path = f"graph-history/{NOW.date()}.json"
+    before = state.read_bytes(sync.SNAPSHOT), state.read_bytes(archive_path)
+    for when in (NOW, NOW - timedelta(seconds=1)):
+        with pytest.raises(sync.StaleSyncWriteError):
+            sync.sync(cfg, state, client, now=when, hygiene_reader=reader)
+        assert (state.read_bytes(sync.SNAPSHOT), state.read_bytes(archive_path)) == before
 
 
 

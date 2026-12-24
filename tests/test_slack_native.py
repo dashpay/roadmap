@@ -1,4 +1,7 @@
 import json
+from io import BytesIO
+from unittest.mock import Mock
+from urllib.error import HTTPError
 
 import pytest
 
@@ -21,6 +24,25 @@ def table(rows, cols, text="x"):
 def message(blocks):
     return {"text": "Fallback", "blocks": blocks, "parse": "none", "link_names": False,
             "unfurl_links": False, "unfurl_media": False}
+
+
+def test_slack_http_post_rejects_redirects_with_timeout(monkeypatch):
+    response = BytesIO()
+    opener = Mock()
+    opener.open.side_effect = HTTPError(slack.API, 302, "Found", {}, response)
+    build = Mock(return_value=opener)
+    monkeypatch.setattr(slack, "build_opener", build)
+
+    with pytest.raises(slack.SlackError, match="HTTP error 302"):
+        slack.http_post(slack.API, {}, b"{}", 100)
+
+    [handler] = build.call_args.args
+    assert isinstance(handler, slack.RejectRedirects)
+    assert opener.open.call_count == 1
+    [request] = opener.open.call_args.args
+    assert request.get_method() == "POST" and request.full_url == slack.API
+    assert opener.open.call_args.kwargs == {"timeout": 20}
+    assert handler.redirect_request(request, response, 302, "Found", {}, "https://example.invalid") is None
 
 
 @pytest.mark.parametrize("blocks", [

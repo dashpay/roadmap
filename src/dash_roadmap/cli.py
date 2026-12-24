@@ -212,7 +212,8 @@ def deliver_card(state, parent, channel, token, replies):
             claim = f"{DELIVERY_DIR}/{filename}"
             marker = {"attempted_at": isoformat(now), "outcome": "uncertain"}
             state.write_json(claim, marker)
-            state.prune_history(keep=30, subdir=DELIVERY_DIR, protected=filename)
+            with suppress(OSError):
+                state.prune_history(keep=30, subdir=DELIVERY_DIR, protected=filename)
 
     try:
         result = post_digest(parent, channel, token, replies, before_send=claim_day)
@@ -220,10 +221,10 @@ def deliver_card(state, parent, channel, token, replies):
         return result
     finally:
         if marker is not None and outcome != "uncertain":
-            with state.lock("sync.lock"):
-                with suppress(FileNotFoundError):
-                    if state.read_json(claim) == marker:
-                        state.write_json(claim, marker | {"outcome": outcome})
+            # The existing claim still prevents a retry if recording the outcome fails.
+            with suppress(OSError, ValueError), state.lock("sync.lock"):
+                if state.read_json(claim) == marker:
+                    state.write_json(claim, marker | {"outcome": outcome})
 
 
 def run_card(args, config, state, artifacts, emit):

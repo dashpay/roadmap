@@ -256,6 +256,62 @@ def test_show_missing_and_refresh_without_register(state, monkeypatch, capsys):
     view = json.loads(capsys.readouterr().out)
     assert not view["epics"] and key(1) in json.dumps(view)
     assert "Decisions Register is not connected. Set DASH_ROADMAP_DECISIONS_TOKEN." in view["warnings"]
+    assert invoke(state, "show") == 0
+    text = capsys.readouterr().out
+    assert key(1) in text and "(untracked)" not in text
+    assert view["untracked_prs"] == []
+
+
+@pytest.mark.parametrize("filters", [(), ("--owner", "decider-e"), ("--mine",)])
+def test_show_preserves_cross_epic_decision_batches(state, monkeypatch, capsys, filters):
+    _, client, _ = sources(monkeypatch)
+    client.get = lambda _: {"login": "decider-e"}
+    state.write_json("roadmap-state.json", signal_snapshot(build(monkeypatch)))
+    monkeypatch.setenv("DASH_ROADMAP_DECISIONS_TOKEN", "test-token")
+    monkeypatch.setattr(cli, "clock", lambda: NOW)
+    assert invoke(state, "show", "--format", "json", *filters) == 0
+    view = json.loads(capsys.readouterr().out)
+    decisions = {row["target"]: row for row in view["actions"] if row["kind"] == "decide"}
+    other = decisions["batch:decider-e:P2:other"]
+    assert {row["target"] for row in other["members"]} == {f"D-{n}" for n in range(6, 12)}
+
+
+def test_show_filters_batch_members_by_epic(state, monkeypatch, capsys):
+    state.write_json("roadmap-state.json", signal_snapshot(build(monkeypatch)))
+    monkeypatch.setenv("DASH_ROADMAP_DECISIONS_TOKEN", "test-token")
+    monkeypatch.setattr(cli, "clock", lambda: NOW)
+    assert invoke(state, "show", "--format", "json", "--epic", "R-107") == 0
+    view = json.loads(capsys.readouterr().out)
+    decisions = {member["target"] for row in view["actions"] if row["kind"] == "decide"
+                 for member in (row["members"] or [row])}
+    assert decisions == {"D-8", "D-9"}
+
+
+@pytest.mark.parametrize("mine", [False, True])
+def test_show_keeps_owned_actions_for_other_authors_prs(state, monkeypatch, capsys, mine):
+    _, client, _ = sources(monkeypatch)
+    state.write_json("roadmap-state.json", signal_snapshot(build(monkeypatch)))
+    monkeypatch.setenv("DASH_ROADMAP_DECISIONS_TOKEN", "test-token")
+    monkeypatch.setattr(cli, "clock", lambda: NOW)
+    for login in ("decider-e", "lead-a"):
+        client.get = lambda _, login=login: {"login": login}
+        filters = ("--mine",) if mine else ("--owner", login)
+        assert invoke(state, "show", "--format", "json", *filters) == 0
+        view = json.loads(capsys.readouterr().out)
+        rows = {(row["kind"], row["target"]): row for row in view["actions"]}
+        visible_prs = {pr["key"] for pr in view["prs"]}
+        if login == "decider-e":
+            assert key(809) not in visible_prs
+            assert rows["decide", "D-14"]["cls"] == 0
+        else:
+            track = rows["track", "author:dev-f"]
+            assert set(track["refs"]) == {key(n) for n in range(820, 823)}
+            assert visible_prs.isdisjoint(track["refs"])
+            [review] = [row for row in rows.values() if row["kind"] == "unblock-review"]
+            assert dict(review["facts"])["approver"] == "rev-d"
+            assert visible_prs.isdisjoint(review["refs"])
+            closed = rows["close-out", "batch:lead-a:P2:other"]
+            assert {row["target"] for row in closed["members"]} == {"R-103", "R-104", "R-105"}
 
 
 def test_show_refresh_uses_default_developer_root(state, monkeypatch, capsys, tmp_path):
@@ -391,6 +447,35 @@ def test_delivery_retention_preserves_the_active_claim(state, delivery, capsys):
     assert result(state, capsys, "digest", "--post-slack")[0] == 0
     assert len(state.list_dir("delivery")) == 30
     assert state.read_json(f"delivery/{NOW.date()}.json")["outcome"] == "delivered"
+    assert result(state, capsys, "digest", "--post-slack") == DUPLICATE
+
+
+def test_delivery_still_sends_when_pruning_fails(state, delivery, monkeypatch, capsys):
+    def fail_prune(*args, **kwargs):
+        raise OSError("Synthetic prune error")
+
+    monkeypatch.setattr(type(state), "prune_history", fail_prune)
+    code, data = result(state, capsys, "digest", "--post-slack")
+    assert code == 0 and data["main_posted"] is True
+    assert len(delivery[1]) == 1
+    assert state.read_json(f"delivery/{NOW.date()}.json")["outcome"] == "delivered"
+    assert result(state, capsys, "digest", "--post-slack") == DUPLICATE
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError])
+def test_delivery_receipt_survives_marker_update_failure(state, delivery, monkeypatch, capsys, error):
+    write_json = type(state).write_json
+
+    def fail_update(guard, path, data):
+        if path.startswith("delivery/") and data["outcome"] == "delivered":
+            raise error("Synthetic marker update error")
+        return write_json(guard, path, data)
+
+    monkeypatch.setattr(type(state), "write_json", fail_update)
+    code, data = result(state, capsys, "digest", "--post-slack")
+    assert code == 0 and data["main_posted"] is True and data["ts"] == "1.2"
+    assert len(delivery[1]) == 1
+    assert state.read_json(f"delivery/{NOW.date()}.json")["outcome"] == "uncertain"
     assert result(state, capsys, "digest", "--post-slack") == DUPLICATE
 
 

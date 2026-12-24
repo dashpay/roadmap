@@ -225,7 +225,7 @@ def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
         except IncompleteReadError as exc:
             github_errors[repo] = str(exc)
 
-    hygiene = hygiene_reader(config.pr_hygiene, config.repos, now=started_at)
+    hygiene = hygiene_reader(config.pr_hygiene, config.repos, now=now)
     lookups = {identity: hygiene.lookup(identity) for identity in live_prs}
     in_release, _ = pr_stacks(live_prs, config.releases[config.active_release])
     totals = {"open_prs": len(live_prs), "unknown_prs": sum(row is None for row, _ in lookups.values()),

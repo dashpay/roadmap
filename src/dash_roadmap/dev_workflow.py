@@ -5,11 +5,11 @@ import re
 from dataclasses import asdict
 from pathlib import Path
 
-from .actions import rank
+from . import actions
 from .config import LOGIN
 from .drift import clock
 from .github_client import require
-from .graph import effective, unread_gate, valid_time
+from .graph import available, effective, unread_gate, valid_time
 from .register import ENDPOINTS
 from .state_guard import UnsafeStatePathError
 from .sync import SCHEMA_VERSION, SNAPSHOT
@@ -106,12 +106,13 @@ def show(config, state, client, args, *, now=None):
     if not connected:
         prs = {key: pr | {"epics": [], "blocked_by": []} for key, pr in prs.items()}
 
-    rows = rank(graph) if connected else []
+    rows = [row for row in actions.prebatch(graph) if row.cls < 3] if connected else []
     selected = {args.epic} if args.epic else epics.keys()
     if args.epic:
         epics = {key: epic for key, epic in epics.items() if key in selected}
         prs = {key: pr for key, pr in prs.items() if selected.intersection(pr["epics"])}
         gates = {key: gate for key, gate in gates.items() if selected.intersection(gate["epics"])}
+    release_prs = prs
     if owner:
         prs = {key: pr for key, pr in prs.items() if any(login and login.casefold() == owner for login in pr_actors(pr))}
         rows = [row for row in rows if any(login.casefold() == owner for login in row.actors)]
@@ -126,17 +127,19 @@ def show(config, state, client, args, *, now=None):
         return epics.keys() & members
 
     rows = [row for row in rows if row_epics(row) or (not args.epic and (
-        row.target in prs or prs.keys() & set(row.refs) or row.target.removeprefix("gate:") in gates
+        row.target in release_prs or release_prs.keys() & set(row.refs) or row.target.removeprefix("gate:") in gates
         or (row.kind == "hygiene" and release == graph["release"]["id"])))]
     if owner:
         linked = {key for pr in prs.values() for key in pr["epics"]}
         linked.update(key for row in rows for key in row_epics(row))
         epics = {key: epic for key, epic in epics.items() if key in linked}
 
+    ranked = actions.order(actions.batch(rows))
+    untracked = [key for key, pr in prs.items() if not pr["epics"]] if available("track", graph["coverage"]) else []
     return {"team": config.team, "release": release, "generated_at": graph["generated_at"],
             "coverage": graph["coverage"], "warnings": warnings, "gates": list(gates.values()),
-            "epics": list(epics.values()), "actions": [asdict(row) for row in rows],
-            "prs": list(prs.values()), "untracked_prs": [pr["key"] for pr in prs.values() if not pr["epics"]]}
+            "epics": list(epics.values()), "actions": [asdict(row) for row in ranked],
+            "prs": list(prs.values()), "untracked_prs": untracked}
 
 
 def display(value):
