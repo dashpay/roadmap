@@ -32,6 +32,8 @@ from .drive_transcripts import (
 )
 from .local_config import source_fingerprint
 from .pr_hygiene import RejectRedirects, isoformat, timestamp
+from .pr_hygiene import age_hours as age_hours
+from .pr_hygiene import nanoseconds as nanoseconds
 from .state_guard import UnsafeStatePathError
 
 REPORT = "drift-report.json"
@@ -99,21 +101,6 @@ def snapshot_prs(state):
     for pr in state["unmapped_prs"]:
         prs.setdefault(pr["key"], pr)
     return prs
-
-
-def nanoseconds(value):
-    """Nanoseconds since the epoch, keeping the sub-microsecond digits `datetime` drops."""
-    moment, extra = timestamp(value)
-    delta = moment - datetime(1970, 1, 1, tzinfo=UTC)
-    micros = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
-    return micros * 1_000 + int(extra)
-
-
-def age_hours(generated_at, since):
-    """Whole hours a PR has spent in its stage at snapshot time, rounded down."""
-    if since is None:
-        return None
-    return (nanoseconds(generated_at) - nanoseconds(since)) // (3_600 * 10**9)
 
 
 def snapshot_age(generated_at, since):

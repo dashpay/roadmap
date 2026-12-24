@@ -133,7 +133,8 @@ def test_sync_exit_codes_distinguish_partial_from_fatal(state, capsys, monkeypat
                     "github_read_errors": len(result["github_read_errors"]),
                     "decisions_available": False, "decisions_open": 0, "decisions_active_blocking": 0,
                     "epics_overdue": 0, "epics_changed": 0, "register_available": False,
-                    "graph_epics": 0, "graph_prs": 0, "graph_linked_prs": 0}
+                    "graph_epics": 0, "graph_prs": 0, "graph_linked_prs": 0,
+                    "actions_p0": 0, "actions_p1": 0, "actions_p2": 0}
 
 
 @pytest.mark.parametrize("error, error_code", [(IncompleteReadError(HOSTILE), "github_incomplete_read"),
@@ -247,3 +248,26 @@ def test_bot_safe_small_lag_and_decisions_outage_do_not_set_partial(state, capsy
     assert code == 0 and data["status"] == "complete" and data["decisions_available"] is False
     assert data["epics_overdue"] == 2 and data["epics_changed"] == 1
     assert HOSTILE not in json.dumps(data)
+
+
+@pytest.mark.parametrize("failed, expected", [(False, (5, 2, 4)), (True, (0, 0, 0))])
+def test_sync_action_counters_are_batched_and_bot_safe_only(state, capsys, monkeypatch, failed, expected):
+    from graph_fixture import NOW, config
+    from test_graph import build
+
+    from dash_roadmap.graph import failed_graph
+    from dash_roadmap.sync import graph_counts
+
+    sample = failed_graph(config(), NOW, "graph_invalid") if failed else build(monkeypatch)
+    result = sync_result() | graph_counts(sample, NOW)
+    monkeypatch.setattr(cli, "GitHubClient", lambda allow_writes: None)
+    monkeypatch.setattr(cli, "sync", lambda *args, **kwargs: result)
+    argv = ["sync", "--team", "platform", "--state-dir", root(state)]
+    code, data = bot_safe(capsys, argv)
+    assert code == 0
+    keys = ("actions_p0", "actions_p1", "actions_p2")
+    assert tuple(data[key] for key in keys) == expected
+    assert all(type(data[key]) is int for key in keys)
+    assert cli.main(argv) == 0
+    plain = capsys.readouterr()
+    assert plain.err == "" and set(keys).isdisjoint(json.loads(plain.out))

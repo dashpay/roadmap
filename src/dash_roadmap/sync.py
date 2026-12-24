@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 
+from .actions import prebatch, rank
 from .bootstrap import (
     FIELD,
     SELECT,
@@ -25,6 +26,7 @@ from .decisions import (
 )
 from .github_client import IncompleteReadError, key_from_node, require
 from .graph import (
+    KIND_INPUTS,
     baseline_eligible,
     build_graph,
     effective,
@@ -48,7 +50,11 @@ REFERENCE = re.compile(
 LATE = {"late", "very-late"}
 SNAPSHOT = "roadmap-state.json"
 GRAPH_HISTORY = "graph-history"
+ACTION_COUNTS = ("actions_p0", "actions_p1", "actions_p2")
 GRAPH_COUNTS = {"register_available": False, "graph_epics": 0, "graph_prs": 0, "graph_linked_prs": 0}
+DAY_INPUTS = ("roadmap", "decisions", "questions", "expectations", "github")
+DAY_NODE_MAP = {"decide": "decisions", "answer": "questions", "deliver": "expectations",
+                **dict.fromkeys(("review", "author-fix", "land"), "prs")}
 FINISHED = {"done", "ignored"}
 
 
@@ -543,6 +549,7 @@ def graph_section(config, live_prs, hygiene, snapshot, now):
     try:
         register = read_register(config.decisions, now=now)
         graph = build_graph(config, register, live_prs, hygiene, snapshot, now)
+        rank(effective(graph, now))
         ensure_serializable(graph)
     except Exception:
         return failed_graph(config, now, "graph_invalid")
@@ -551,28 +558,74 @@ def graph_section(config, live_prs, hygiene, snapshot, now):
 
 def graph_counts(graph, now):
     if graph is None or graph["error"] is not None:
-        return GRAPH_COUNTS
+        return GRAPH_COUNTS | dict.fromkeys(ACTION_COUNTS, 0)
     graph = effective(graph, now)
-    return {"register_available": graph["coverage"]["roadmap"] and graph["coverage"]["decisions"],
+    totals = Counter(row.cls for row in rank(graph))
+    return {**{key: totals[cls] for cls, key in enumerate(ACTION_COUNTS)},
+            "register_available": graph["coverage"]["roadmap"] and graph["coverage"]["decisions"],
             "graph_epics": len(graph["epics"]), "graph_prs": len(graph["prs"]),
             "graph_linked_prs": sum(pr["open"] is True and pr["in_release"] is True and bool(pr["epics"])
                                     for pr in graph["prs"].values())}
 
 
+def incomplete_action(graph, kind, target):
+    if kind == "re-date":
+        return graph["gates"].get(target.removeprefix("gate:"), {}).get("state") == "uncertain"
+    if kind in DAY_NODE_MAP:
+        node = graph[DAY_NODE_MAP[kind]].get(target)
+        return (node is not None and node.get("open", True) is True
+                and any(not graph["epics"][key]["complete"] for key in node["epics"]))
+    return False
+
+
+def merge_action_days(graph, history, now):
+    today, release = graph["today"], graph["release"]["id"]
+    parts = {}
+    for day, entry in history.items():
+        days = valid_history_parts(entry, day, graph["team"], now).get("days")
+        if days is not None and days["release"] == release:
+            parts[day] = days["values"]
+    before_today = max((day for day in parts if day < today), default=None)
+    # Count from the prior day, but preserve the newest information during an outage.
+    prior = parts.get(before_today, {})
+    latest = parts.get(today, prior)
+    graph = effective(graph, now)
+    coverage = graph["coverage"]
+    if graph["error"] is not None or not all(coverage[key] for key in DAY_INPUTS):
+        return dict(latest)
+
+    counting = {kind for kind, inputs in KIND_INPUTS.items() if "hygiene" not in inputs or coverage["hygiene"]}
+    values = {}
+    for identifier, value in latest.items():
+        kind, _, target = identifier.partition(":")
+        if kind not in counting or incomplete_action(graph, kind, target):
+            values[identifier] = value
+
+    for row in prebatch(graph):
+        if row.cls < 2 and row.kind in counting:
+            values[row.action_id] = prior.get(row.action_id, 0) + 1
+    return values
+
+
 def read_graph_history(state, graph, previous, now, warnings):
     history = {}
+    read_failed = False
     try:
         names = state.list_dir(GRAPH_HISTORY)
     except (OSError, UnsafeStatePathError):
         warnings.append("graph_history_failed")
         names = []
+        read_failed = True
     for name in names:
         if HISTORY_FILE.fullmatch(name):
             try:
-                history[name[:-5]] = read_saved_snapshot(state, f"{GRAPH_HISTORY}/{name}")
+                history[name[:-5]] = state.read_json(f"{GRAPH_HISTORY}/{name}")
             except (OSError, UnsafeStatePathError):
                 if "graph_history_failed" not in warnings:
                     warnings.append("graph_history_failed")
+                read_failed |= name[:-5] == graph["today"]
+            except (ValueError, RecursionError):
+                continue
     graph = with_history(graph, history)
     prior = (previous or {}).get("graph")
     if isinstance(prior, dict) and prior.get("team") == graph["team"] and isinstance(prior.get("register"), dict):
@@ -583,12 +636,13 @@ def read_graph_history(state, graph, previous, now, warnings):
             if current is None or stamp > current:
                 graph["register"]["last_ok_at"] = last_ok
     kept = valid_history_parts(history.get(graph["today"]), graph["today"], graph["team"], now)
-    return graph, kept
+    graph["action_days"] = merge_action_days(graph, history, now)
+    return graph, kept, read_failed
 
 
 def write_graph_history(state, graph, kept, warnings):
     entry = {"schema_version": 1, "team": graph["team"], "date": graph["today"], **kept}
-    if graph["register"]["last_ok_at"] is not None:
+    if graph["coverage"]["roadmap"] and graph["register"]["last_ok_at"] is not None:
         entry["last_ok_at"] = graph["register"]["last_ok_at"]
     if baseline_eligible(graph):
         entry["baseline"] = {"generated_at": graph["generated_at"], "graph": graph}
@@ -626,10 +680,11 @@ def publish_snapshot(state, snapshot, config, warnings):
     apply_delta(snapshot, baseline, kind, config)
     graph = snapshot.get("graph")
     if graph is not None:
-        graph, kept = read_graph_history(state, graph, previous, now[0], warnings)
+        graph, kept, read_failed = read_graph_history(state, graph, previous, now[0], warnings)
         snapshot["graph"] = graph
     state.write_json(SNAPSHOT, snapshot)
-    if graph is not None:
+    # A transient read failure can hide healthy parts of today's archive.
+    if graph is not None and not read_failed:
         write_graph_history(state, graph, kept, warnings)
     try:
         if history_error is not None:
