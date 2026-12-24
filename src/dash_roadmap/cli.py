@@ -382,9 +382,10 @@ def run_card(args, config, state, artifacts, emit):
     if stamp is None:
         output({"ok": False, "error_code": "invalid_data"})
         return 1
-    now = clock() if args.post_slack or args.summary_only else stamp[0]
+    offline = bool(artifacts)
+    now = stamp[0] if offline else clock()
     graph = effective(graph, now)
-    local = load_local(state) if args.post_slack or (args.summary_only and args.include_drift) else None
+    local = load_local(state) if args.post_slack or (args.include_drift and not offline) else None
     signal_set, active_files = None, {}
     if args.include_drift:
         if local is None:

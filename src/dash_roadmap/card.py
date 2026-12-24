@@ -50,9 +50,9 @@ VERDICT_LABEL = {"off_track": ("🔴", "Off track"), "at_risk": ("🟡", "At ris
 PR_STAGE = {"ready-for-human": "review", "waiting-bots": "waiting for bots",
             "waiting-author": "waits on its author", "waiting-self-review": "self-review",
             "ready-to-merge": "ready to merge", "draft": "draft"}
-# A label can contain Unicode letters, numbers and combining marks. Inspect the
-# last label separately so the length and letter test use Unicode properties.
-DOMAIN_RUN = re.compile(r"(?:[^\W_][\w-]*\.)+[^\W_][\w-]*")
+# The final label has 2–24 Unicode word characters excluding digits and underscores.
+# A trailing underscore or hyphen can be punctuation after a domain.
+DOMAIN_RUN = re.compile(r"(?:[^\W_][\w-]*\.)+[^\W\d_]{2,24}(?![^\W_])")
 LINK_TOKEN = re.compile(r"<([^<>\s|]+)\|([^<>]+)>")
 LINEBREAKS = frozenset("\t\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 NODE_MARKER = "\x00"
@@ -71,12 +71,7 @@ def safe_text(value, target, limit=None):
     if limit is not None and len(value) > limit:
         value = value[:limit].rstrip() + "…"
 
-    def guard(match):
-        run = match[0]
-        ending = run.rsplit(".", 1)[1]
-        return run.replace(".", "․") if 2 <= len(ending) <= 24 and ending.isalpha() else run
-
-    return plain(DOMAIN_RUN.sub(guard, value), target=target)
+    return plain(DOMAIN_RUN.sub(lambda match: match[0].replace(".", "․"), value), target=target)
 
 
 def fit(value, visible, raw, target="slack"):
@@ -344,7 +339,7 @@ class Card:
                 if frees:
                     freed = [self.node_ref(k, "prs") for k in action.refs
                              if self.graph["prs"].get(k, {}).get("open") is True]
-                    part = group(freed[:1], "") if frees == 1 and freed else None
+                    part = group(freed, "") if len(freed) == 1 else None
                     body.extend((" · frees " if facts.get("last_item") else " — frees ", ("free", part, frees)))
                 if facts.get("irreversible"):
                     suffix.append((" · cannot be undone",))
@@ -398,7 +393,7 @@ class Card:
                 raise ValueError("Unsupported card action")
 
         reason = ()
-        if evidence and action.kind != "follow-up" and evidence.explanation("reason", 120):
+        if action.reason and action.kind != "follow-up" and evidence and evidence.explanation("reason", 120):
             has_dash = any(isinstance(part, str) and " — " in part or isinstance(part, tuple) for part in body)
             reason = (" · " if has_dash else " — ", SignalProse(evidence.finding.get("reason", ""),
                                                                signal=evidence, field="reason", visible=120))
@@ -482,6 +477,12 @@ class Card:
                     authors[name] += len(member.refs)
             return ["Link untracked PRs to epics — ",
                     SafeProse(", ".join(f"{name} ({count})" for name, count in sorted(authors.items())), visible=120)]
+        if action.kind == "author-fix":
+            stages = {dict(member.facts).get("engine_state") for member in members}
+            if stages == {"waiting-self-review"}:
+                verb = "Finish the self-review of"
+            elif stages != {"waiting-author"}:
+                verb = "Follow up on"
         noun = {"close-out": "epic", "review": "PR", "author-fix": "PR", "land": "PR",
                 "answer": "question", "deliver": "expectation"}[action.kind]
         return [f"{verb} {plural(len(members), noun)}", group(map(self.action_target, members))]
@@ -552,21 +553,25 @@ class Card:
         date_label = short_date(self.graph["today"])
         team = fit(self.config.display_name, 55, 95)
         release = fit(self.release, 25, 45)
-        opened = {name: {key for epic in self.epics for key in epic["open"][name]}
-                  for name in ("prs", "issues", *HOLDS)}
-        work = sum(sum(self.graph[name].get(key, {}).get("open") is True for key in opened[name])
-                   for name in ("prs", "issues"))
-        scale = f"{plural(work, 'open item')} in {plural(len(self.epics), 'epic')}"
-        late = {key for epic in self.epics for key in self.late_reviews(epic)}
-        counts = [plural(len(opened[name]), label) for name, label in
-                  zip(HOLDS, ("decision", "question", "expectation"), strict=True) if opened[name]]
-        if late:
-            counts.append(plural(len(late), "late review"))
-        if counts:
-            scale += f" · {natural_list(counts)} in the way"
+        scale = []
+        if self.coverage["roadmap"]:
+            opened = {name: {key for epic in self.epics for key in epic["open"][name]}
+                      for name in ("prs", "issues", *HOLDS)}
+            work = sum(sum(self.graph[name].get(key, {}).get("open") is True for key in opened[name])
+                       for name in ("prs", "issues"))
+            if work:
+                scale.append(f"{plural(work, 'open item')} in {plural(len(self.epics), 'epic')}")
+            late = {key for epic in self.epics for key in self.late_reviews(epic)}
+            counts = [plural(len(opened[name]), label) for name, label in
+                      zip(HOLDS, ("decision", "question", "expectation"), strict=True) if opened[name]]
+            if late:
+                counts.append(plural(len(late), "late review"))
+            if counts:
+                scale.append(f"{natural_list(counts)} in the way")
         title = f"*{team} · {release} · {date_label}*"
+        scale_line = "\n" + " · ".join(scale) if scale else ""
         for limit in range(20, -1, -1):
-            heading = f"{title}\n{self.verdict_line('slack', limit)}\n{scale}"
+            heading = f"{title}\n{self.verdict_line('slack', limit)}{scale_line}"
             if len(heading) <= 600:
                 return slack_section(heading)
         raise InvalidBlocks("Card heading does not fit")

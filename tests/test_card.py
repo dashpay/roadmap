@@ -8,12 +8,17 @@ from graph_fixture import (
     FOLDER,
     NOW,
     STAMP,
+    STANDUP,
     config,
+    expectation,
     key,
     meetings,
+    question,
     signal_finding,
     signal_snapshot,
+    world,
 )
+from graph_fixture import target as work_target
 from test_graph import build
 from test_signals import load
 
@@ -85,7 +90,7 @@ def test_world_card(graph, state):
     assert set(url for url, _ in LINK.findall(all_text([parent, *replies]))) <= urls
 
 
-def test_stress_rows_and_overflow(graph, monkeypatch):
+def test_stress_rows_and_overflow(graph, state, monkeypatch):
     long = "&" * 300
     template = graph["epics"]["R-101"]
     for i in range(201, 233):
@@ -97,7 +102,12 @@ def test_stress_rows_and_overflow(graph, monkeypatch):
     rows = [actions.Action("decide", f"D-{9_000_000_000+i}", ("a"*39, "b"*39, "c"*39, "d"*39),
                            2, 1, 1) for i in range(60)]
     monkeypatch.setattr(actions, "rank", lambda *a, **kw: rows)
-    parent, replies, _ = render(graph)
+    graph["delta"].update(baseline_at=STAMP, opened=["D-1"], merged=[key(806)], dropped=[key(807)])
+    summaries = [f"Scope update {i}." for i in range(8)]
+    cite = meetings(state, (STANDUP, STAMP[:10], "\n".join(summaries)))
+    changes = load(state, graph, *(signal_finding(cite(summary), classification="scope_shift", about=[],
+                                                summary=summary) for summary in summaries))
+    parent, replies, _ = render(graph, signal_set=changes)
     for payload in [parent, *replies]:
         blocks, chars = validate_message(payload, parent=payload is parent)
         assert blocks <= 50 and chars <= 40_000
@@ -107,6 +117,13 @@ def test_stress_rows_and_overflow(graph, monkeypatch):
         assert all_text([parent, *replies]).count(f"|{identifier}>") == 1
     for i in range(201, 233):
         assert all_text([parent, *replies]).count(f"|R-{i}>") == 1
+    change_rows = container(parent, "What changed")["child_blocks"]
+    more = [reply for reply in replies if reply["text"] == "More"]
+    assert len(change_rows) == 6
+    assert sum(summary in all_text(more) for summary in summaries) == 5
+    displayed = all_text([change_rows, *more])
+    for change in ["*Decisions*", "*Merged*", "*Closed without merge*", *summaries]:
+        assert displayed.count(change) == 1
 
 
 def test_proof_witness_coordinates_and_deduplication(graph, monkeypatch):
@@ -211,7 +228,9 @@ def test_table_variants(graph, monkeypatch, columns):
     for stamp, expected in [(STAMP, "Roadmap unavailable since Dec 21, 09:00 UTC"),
                             (None, "Roadmap has not been read yet")]:
         unread["register"]["last_ok_at"] = stamp
-        assert cells(render(unread)[0])[1][0] == expected
+        parent, _, _ = render(unread)
+        assert cells(parent)[1][0] == expected
+        assert len(text(parent["blocks"][0]).splitlines()) == 2
 
 
 @pytest.mark.parametrize("missing,code,expected", [
@@ -456,6 +475,7 @@ def test_failed_and_old_graphs_have_zero_counts_and_one_table(graph, state, monk
         rendered = release_graph.effective(graph, cli.clock())
         parent, _, _ = card.build_card(rendered, config(), cli.clock())
         assert expected_code in text(parent["blocks"][0])
+        assert len(text(parent["blocks"][0]).splitlines()) == 2
         assert len(cells(parent)) == 2
         graph["error"] = None
         monkeypatch.setattr(cli, "clock", lambda: NOW + timedelta(hours=4))
@@ -476,3 +496,221 @@ def test_trim_reaches_last_action_then_refuses_oversize_parent(graph, monkeypatc
         render(graph)
     action_sizes = [len(g[0]["child_blocks"]) if g else 0 for g in checked if len(g) <= 1]
     assert action_sizes == [6, 5, 4, 3, 2, 1, 0]
+
+
+def test_plain_card_expires_snapshot_at_render_time(state, graph, capsys, monkeypatch):
+    state.write_json("roadmap-state.json", {"team": "platform", "generated_at": STAMP, "graph": graph})
+    monkeypatch.setattr(cli, "clock", lambda: NOW + timedelta(hours=4))
+    assert cli.main(cli_args(state)) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert "⚪ Unknown" in output.out
+    assert "this snapshot is 4 h old" in output.out
+    assert "Waiting" not in output.out and "Example milestone 101" not in output.out
+
+
+def test_plain_card_uses_configured_drift_source(state, graph, monkeypatch):
+    state.write_json("roadmap-state.json", signal_snapshot(graph))
+    monkeypatch.setattr(cli, "clock", lambda: NOW)
+    monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
+    local = cli.load_local(state)
+    checked = []
+
+    def load(source, guard, folder, fingerprint, effective):
+        checked.append((folder, fingerprint))
+        return drift.SignalSet((), 0, 0, 0, ())
+
+    monkeypatch.setattr(cli, "load_signals", load)
+    assert cli.main(cli_args(state) + ["--include-drift"]) == 0
+    assert checked == [(local.drive_folder, local.source_fingerprint)]
+
+
+@pytest.mark.parametrize("blocked,frees,linked", [((806, 807), 1, False), ((806,), 2, True)])
+def test_decision_free_link_depends_on_one_open_blocked_pr(graph, blocked, frees, linked):
+    action = actions.Action("decide", "D-13", ("decider-e",), 0, 1, 1,
+                            refs=tuple(map(key, blocked)), facts=(("frees_prs", frees),))
+    line = card.Card(graph, config(), NOW, None, {}).action_line(6, action)
+    assert ("#806" in dict(LINK.findall(line)).values()) == linked
+    if not linked:
+        assert "frees 1 PR" in line
+
+
+def test_decision_batch_keeps_standup_link_without_member_reason(state, graph):
+    quote = "D-2 needs a closer look"
+    cite = meetings(state, (STANDUP, STAMP[:10], quote))
+    reason = "the vendor audit slipped"
+    findings = load(state, graph, signal_finding(cite(quote), about=["D-2"], reason=reason))
+    active_files = drift.active_transcripts(state, "platform", FOLDER)
+    parent, replies, _ = render(graph, signal_set=findings, active_files=active_files)
+    [line] = [value for value in all_text(container(parent, "6 more actions")).splitlines()
+              if "decisions in the way" in value and "standup" in value]
+    assert ("https://drive.google.com/file/d/" + STANDUP + "/view", "Dec 21 standup") in LINK.findall(line)
+    assert reason not in line
+    assert quote in all_text(replies)
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("_example.us_", "＿example․us＿"),
+    ("example.us-", "example․us-"),
+    ("example.us-based", "example․us-based"),
+    ("5.2", "5.2"),
+    ("v5.2-dev", "v5.2-dev"),
+    ("example.us2", "example.us2"),
+])
+@pytest.mark.parametrize("target", ["slack", "plain"])
+def test_bare_domain_suffix_boundaries(value, expected, target):
+    assert card.safe_text(value, target) == expected
+
+
+@pytest.mark.parametrize("stages,verb", [
+    (("waiting-self-review",) * 3, "Finish the self-review of"),
+    (("waiting-author",) * 3, "Address the review of"),
+    (("waiting-self-review", "waiting-author", "waiting-author"), "Follow up on"),
+])
+def test_author_fix_batch_uses_members_stages(graph, stages, verb):
+    members = [actions.Action("author-fix", key(n), ("dev-b",), 1, 2, 1, epic="R-102",
+                              facts=(("engine_state", stage),))
+               for n, stage in zip((801, 802, 803), stages, strict=True)]
+    [batch] = actions.batch(members)
+    line = card.Card(graph, config(), NOW, None, {}).action_line(6, batch)
+    assert f" · {verb} 3 PRs: " in line
+    assert len(LINK.findall(line)) == 3
+
+
+def graph_with_register_holds(monkeypatch):
+    _, data, _, _ = world()
+    data["questions"]["items"].append(question(work_target(901)))
+    data["expectations"]["items"].append(expectation(work_target(901), due="2026-12-20"))
+    return build(monkeypatch, data)
+
+
+def card_signal(*, node=None, speaker="Dev Example", quote="A sample standup excerpt", **fields):
+    citation = {"type": "transcript", "transcript_file_id": STANDUP,
+                "start_char": 0, "end_char": len(quote), "speaker": speaker}
+    fact = signals.CitationFact(STANDUP, "a"*64, 0, len(quote), quote, STAMP[:10], speaker,
+                                speaker.casefold(), frozenset({node} if node else ()), False)
+    finding = signal_finding(citation, about=[node] if node else [], recommended_action="Discuss the sample")
+    finding.update(fields)
+    return signals.Signal("example", finding, (fact,), (STAMP[:10], NOW, STANDUP),
+                          (node,) if node else (), True, node, None, True, False)
+
+
+ROW_CASES = [
+    ("decide", "D-12", "Decide", ()),
+    ("answer", "Q-21", "Answer", ()),
+    ("deliver", "E-31", "Deliver", (("days_late", 1),)),
+    ("review", key(801), "Review", ()),
+    ("author-fix", key(801), "Finish the self-review of", (("engine_state", "waiting-self-review"),)),
+    ("author-fix", key(801), "Address the review of", (("engine_state", "waiting-author"),)),
+    ("land", key(801), "Merge", ()),
+    ("re-date", "gate:5.2/testing", "Set a new date for", ()),
+    ("re-date", "gate:5.2/testing", "Set a date for", ()),
+    ("close-out", "R-103", "Close", (("status", "empty"),)),
+    ("close-out", "R-110", "Close", (("status", "ready"),)),
+    ("track", "author:sample", "Link", (("author", "a"*39),)),
+    ("track", "signal:example", "Link", (("author", "a"*39),)),
+    ("unblock-review", "area:sample", "Name a second", (("area", "storage"), ("approver", "a"*39))),
+    ("stale", "author:sample", "Close or revive", ()),
+    ("hygiene", "release:5.2", "late PRs on the release branch", (("busiest_author", "a"*39), ("busiest_count", 2))),
+    ("follow-up", "signal:example", "Discuss the sample", ()),
+]
+BATCH_CASES = [(*case, True) for case in ROW_CASES if case[0] in actions.BATCHABLE and
+               case[1] != "signal:example" and case[2] != "Finish the self-review of"]
+
+
+@pytest.mark.parametrize("kind,target_id,wording,facts,is_batch", [
+    *[(*case, False) for case in ROW_CASES],
+    *BATCH_CASES,
+], ids=[f"single-{kind}-{i}" for i, (kind, *_) in enumerate(ROW_CASES)] +
+       [f"batch-{kind}-{i}" for i, (kind, *_) in enumerate(BATCH_CASES)])
+def test_action_templates_fit_with_longest_logins_without_prose(monkeypatch, kind, target_id, wording,
+                                                             facts, is_batch):
+    graph = graph_with_register_holds(monkeypatch)
+    if wording == "Set a date for":
+        graph["gates"]["5.2/testing"]["state"] = "undated"
+    attached = target_id == "signal:example"
+    signal = card_signal()
+    signal_set = drift.SignalSet((signal,), 0, 0, 0, ())
+    actors = () if kind == "hygiene" else tuple(letter*39 for letter in "abcd")
+    refs = (key(801),) if attached and kind == "track" else (key(801), key(802)) if kind in {
+        "track", "stale", "hygiene", "unblock-review"} else ()
+    action = actions.Action(kind, target_id, actors, 1, 1, 1, 48, refs=refs, facts=facts,
+                            inferred=attached, signals=(signal.id,) if attached else ())
+    if is_batch:
+        if kind == "decide":
+            wording = "decisions in the way of"
+        action = replace(action, target="batch:example", members=(action, action, action))
+    monkeypatch.setattr(actions, "rank", lambda *a, **kw: [action])
+    model = card.Card(graph, config(), NOW, signal_set, {})
+    monkeypatch.setattr(model, "node_title", lambda ref: "")
+    for rank, maximum, links in [(1, 560, 3), (6, 900, 8)]:
+        line = model.action_line(rank, action)
+        assert wording in line
+        for actor in actors[:2]:
+            assert f"*{actor}*" in line
+        assert len(line) <= maximum and len(LINK.findall(line)) <= links
+
+
+def test_19_digit_pr_number_in_normal_repository_keeps_its_link(graph, monkeypatch):
+    number = 9_999_999_999_999_999_999
+    graph["prs"][key(number)] = graph["prs"][key(801)] | {"key": key(number), "number": number, "title": "&"*300}
+    row = actions.Action("review", key(number), ("a"*39, "b"*39), 0, 1, 1)
+    monkeypatch.setattr(actions, "rank", lambda *a, **kw: [row])
+    parent, _, _ = render(graph)
+    assert LINK.findall(text(parent["blocks"][1])) == [(f"https://github.com/example-org/app/pull/{number}", f"#{number}")]
+    assert validate_message(parent, parent=True)
+
+
+HOSTILE_FIELDS = (
+    "epic title", "PR title", "issue title", "decision question", "question text", "expectation text", "milestone",
+    "gate label", "area name", "speaker", "quote", "topic", "reason", "summary",
+)
+FIELD_SENTINEL = "Probe"
+FIELD_INJECTION = FIELD_SENTINEL + " example.us- <!channel> <@U12> <HtTpS://example.us|tap> " + chr(96) + "x" + chr(96)
+
+
+def card_with_hostile_field(monkeypatch, field):
+    graph = graph_with_register_holds(monkeypatch)
+    nodes = {
+        "epic title": ("epics", "R-101", "title"),
+        "PR title": ("prs", key(801), "title"),
+        "issue title": ("issues", key(901), "title"),
+        "decision question": ("decisions", "D-13", "question"),
+        "question text": ("questions", "Q-21", "question"),
+        "expectation text": ("expectations", "E-31", "what"),
+        "milestone": ("prs", key(801), "milestone"),
+        "gate label": ("gates", "5.2/testing", "label"),
+    }
+    signal = None
+    if field in nodes:
+        group, node, prop = nodes[field]
+        graph[group][node][prop] = FIELD_INJECTION
+        if field == "issue title":
+            signal = card_signal(node=node)
+    elif field == "area name":
+        for n in (810, 811, 812, 813):
+            graph["prs"][key(n)]["hygiene"]["asks"][0]["area"] = FIELD_INJECTION
+    elif field in {"speaker", "quote"}:
+        signal = card_signal(node=key(805), **{field: FIELD_INJECTION})
+    elif field == "topic":
+        signal = card_signal(topic=FIELD_INJECTION)
+    elif field == "reason":
+        signal = card_signal(node=key(801), reason=FIELD_INJECTION)
+    elif field == "summary":
+        signal = card_signal(classification="scope_shift", summary=FIELD_INJECTION)
+    return graph, drift.SignalSet((signal,) if signal else (), 0, 0, 0, ())
+
+
+@pytest.mark.parametrize("field", HOSTILE_FIELDS)
+def test_card_escapes_injections_in_each_untrusted_field(monkeypatch, field):
+    graph, signal_set = card_with_hostile_field(monkeypatch, field)
+    parent, replies, urls = render(graph, signal_set=signal_set)
+    payload = all_text([parent, *replies])
+    preview = card.render_card_html(parent, replies, urls)
+    if field == "milestone":
+        assert FIELD_SENTINEL not in payload and FIELD_SENTINEL not in preview
+    else:
+        assert FIELD_SENTINEL in payload and FIELD_SENTINEL in preview
+        assert "example․us-" in payload and "example․us-" in preview
+    for value in ("example.us", "<!channel>", "<@U12>", "<HtTpS://", chr(96) + "x" + chr(96)):
+        assert value not in payload and value not in preview

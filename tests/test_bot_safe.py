@@ -5,6 +5,8 @@ from io import BytesIO
 from urllib.error import HTTPError, URLError
 
 import pytest
+from graph_fixture import NOW, signal_snapshot
+from test_card import FIELD_SENTINEL, HOSTILE_FIELDS, all_text, card_with_hostile_field
 from test_drive_transcripts import FOLDER, TOKEN, FakeDrive, drive_file
 
 from dash_roadmap import cli, drift, drive_transcripts, slack
@@ -336,3 +338,29 @@ def test_v2_bot_safe_keys_and_expiry(state, capsys, monkeypatch, mode):
 def test_v2_refuses_unsupported_modes(state, capsys, extras, reason):
     argv = ["digest", "--card", "v2", "--team", "platform", "--state-dir", root(state), *extras]
     assert bot_safe(capsys, argv) == (2, {"ok": False, "error_code": reason})
+
+
+@pytest.mark.parametrize("field", HOSTILE_FIELDS)
+@pytest.mark.parametrize("mode", ["--summary-only", "--post-slack"])
+def test_v2_bot_safe_keeps_every_untrusted_field_out_of_stdout(state, capsys, monkeypatch, field, mode):
+    graph, signal_set = card_with_hostile_field(monkeypatch, field)
+    state.write_json("roadmap-state.json", signal_snapshot(graph))
+    monkeypatch.setattr(cli, "clock", lambda: NOW)
+    monkeypatch.setattr(cli, "load_signals", lambda *a: signal_set)
+    monkeypatch.setenv("DASH_ROADMAP_SLACK_CHANNEL_ID", "C" * 9)
+    monkeypatch.setenv(slack.ENV_TOKEN, "test-token")
+    posts = []
+
+    def send(payload, channel, token):
+        posts.append(payload)
+        return {"ok": True, "channel_redacted": "C…", "ts": "1.2", "chars": len(payload["text"])}
+
+    monkeypatch.setattr(slack, "send_message", send)
+    argv = ["digest", "--card", "v2", "--team", "platform", "--state-dir", root(state), "--include-drift", mode]
+    code, data = bot_safe(capsys, argv)
+    assert code == 0 and data["ok"] is True
+    assert FIELD_SENTINEL not in json.dumps(data)
+    if mode == "--post-slack":
+        assert posts and (FIELD_SENTINEL in all_text(posts)) == (field != "milestone")
+    else:
+        assert not posts
