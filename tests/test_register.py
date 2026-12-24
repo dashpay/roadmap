@@ -14,9 +14,10 @@ from graph_fixture import (
     payloads,
     question,
     target,
+    world,
 )
 
-from dash_roadmap import decisions, register
+from dash_roadmap import decisions, graph, register
 from dash_roadmap.config import DECISIONS_ORIGIN
 
 SETTINGS = {"enabled": True}
@@ -212,6 +213,21 @@ def test_redacted_and_inactive_records_are_dropped(monkeypatch):
     result, _ = read(monkeypatch, payloads(decisions=[hidden, draft, decision(3)], questions=[q]))
     assert result["decisions"]["ok"] and set(result["decisions"]["items"]) == {"D-3"}
     assert result["questions"]["ok"] and not result["questions"]["items"]
+
+
+@pytest.mark.parametrize("state", ["closed", "resolved", "archived", "superseded", "cancelled"])
+def test_closed_decision_preserves_endpoint_coverage(monkeypatch, state):
+    closed = decision(1)
+    closed["decision"]["status"]["state"] = state
+    data = payloads(epics=[epic(101)], decisions=[closed], questions=[question()], expectations=[expectation()])
+    result, _ = read(monkeypatch, data)
+    cfg, _, _, hygiene = world()
+    built = graph.build_graph(cfg, result, {}, hygiene, {"pr_hygiene": hygiene.metadata()}, NOW)
+    assert all(built["coverage"][name] for name in ENDPOINTS)
+    assert built["decisions"] == {}
+    assert set(built["epics"]) == {"R-101"}
+    assert set(built["questions"]) == {"Q-21"}
+    assert set(built["expectations"]) == {"E-31"}
 
 
 def test_missing_seen_state_remains_unknown_and_repositories_are_normalized(monkeypatch):

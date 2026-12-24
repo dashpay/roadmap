@@ -240,19 +240,21 @@ def pull_nodes(config, live, release, failed, hygiene, membership, seen, anchors
 
 def target_epics(target, membership, anchors, decisions):
     kind, key = target["kind"], target["key"]
-    if kind == "decision":
-        return set(decisions.get(key, {}).get("epics", ()))
     epics = set(membership.get((kind, key), ()))
-    if kind in {"issue", "epic"} and key in anchors:
+    if kind == "decision":
+        epics.update(decisions.get(key, {}).get("epics", ()))
+    elif kind in {"issue", "epic"} and key in anchors:
         epics.add(anchors[key])
     return epics
 
 
 def link_register_nodes(graph, epics, membership, anchors):
     for name, singular in LISTS.items():
+        for key, epic in epics.items():
+            for identifier in epic["holds"][name]:
+                membership[singular, identifier].add(key)
         for identifier, node in graph[name].items():
             epics_for_node = set(membership.get((singular, identifier), ()))
-            epics_for_node.update(key for key, epic in epics.items() if identifier in epic["holds"][name])
             for target in node["about" if name == "expectations" else "blocks"]:
                 epics_for_node.update(target_epics(target, membership, anchors, graph["decisions"]))
             node["epics"] = sorted(epics_for_node)

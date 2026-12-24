@@ -7,6 +7,7 @@ from time import monotonic
 
 from .config import DECISIONS_ORIGIN, LOGIN, target_date
 from .decisions import (
+    CLOSED_STATES,
     CURSOR,
     READ_ERRORS,
     STATUSES,
@@ -30,7 +31,7 @@ LISTS = {"decisions": "decision", "questions": "question", "expectations": "expe
 ENDPOINTS = ("roadmap", *LISTS)
 RECORD_ID = re.compile(r"[RDQE]-[1-9][0-9]{0,9}", re.ASCII)
 GITHUB_KINDS = {"pullRequest", "issue", "epic"}
-DECISION_CLOSED = {"draft", "decided", "carriedOut", "done", "deferred", "withdrawn", "replaced", "notADecision"}
+DECISION_CLOSED = frozenset(CLOSED_STATES) | {"draft", "carriedOut", "done", "deferred", "replaced", "notADecision"}
 QUESTION_OPEN = {"asked", "clarifying"}
 QUESTION_CLOSED = {"answered", "withdrawn"}
 EXPECTATION_OPEN = {"proposed", "asked", "countered", "agreed", "delivered"}
@@ -194,6 +195,8 @@ def parse_register_decision(view, origin):
     clean.update(visibility=visibility, status={"state": status}, decider=actor)
     copy = {key: view[key] for key in ("level", "computedLevel") if key in view}
     parsed = parse_decision(copy | {"decision": clean, "frees": frees}, origin)
+    if parsed is None:
+        return None
     picks_agree = "picks" in view and string(view["picks"]) == "agree"
     return {key: parsed[key] for key in ("id", "question", "level", "status", "created_at", "decider")} | {
         "irreversible": parsed["cannot_be_undone"], "frees_prs": parsed["frees_prs"],

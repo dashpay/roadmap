@@ -101,6 +101,24 @@ def test_unread_decisions_preserve_holds_but_never_assume_completion(monkeypatch
     assert result["epics"]["R-102"]["open"]["decisions"] == result["epics"]["R-103"]["open"]["decisions"] == ["D-91"]
 
 
+@pytest.mark.parametrize("membership", ["item", "hold"])
+def test_unread_decision_retains_roadmap_membership_for_targets(monkeypatch, membership):
+    epic_data = (epic(101, items=[item("D-1", "decision")]) if membership == "item"
+                 else epic(101, holds=["D-1"]))
+    about = {"kind": "decision", "decision": "D-1"}
+    due = "2027-02-01"
+    data = payloads(epics=[epic_data], questions=[question(about)], expectations=[expectation(about, due=due)])
+    data["decisions"] = {}
+
+    result = build(monkeypatch, data)
+    assert result["coverage"]["decisions"] is False
+    assert result["expectations"]["E-31"]["epics"] == ["R-101"]
+    assert result["expectations"]["E-31"]["in_scope"] is True
+    assert result["epics"]["R-101"]["due"] == due
+    assert result["questions"]["Q-21"]["epics"] == ["R-101"]
+    assert result["questions"]["Q-21"]["in_scope"] is True
+
+
 @pytest.mark.parametrize("bad_endpoint", ["roadmap", "questions"])
 def test_wire_failure_does_not_fail_graph(monkeypatch, bad_endpoint):
     hidden = decision(1)
