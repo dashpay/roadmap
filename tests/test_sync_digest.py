@@ -368,7 +368,9 @@ def drift_fixture(platform, state, transcript=None, *, findings=None, unmapped=0
     candidate = {"schema_version": 1, "team": "platform", "snapshot_generated_at": snapshot["generated_at"],
                  "findings": findings}
     allowed = active_transcripts(state, "platform", FOLDER)
-    report = verify_drift_report(candidate, snapshot, transcript_reader(state, allowed))
+    # Seed a legacy report, including mixed citations saved before hygiene masking.
+    legacy = {key: value for key, value in snapshot.items() if key != "graph"}
+    report = verify_drift_report(candidate, legacy, transcript_reader(state, allowed), now=NOW)
     report[REPORT_FOLDER_KEY] = FOLDER
     state.write_json("drift-report.json", report)
     return snapshot

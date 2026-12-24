@@ -457,7 +457,8 @@ def main(argv=None):
             rejected = len(result["rejected_findings"])
             emit({"team": result["team"], "status": "rejected_findings" if rejected else "ok",
                     "dry_run": result["dry_run"], "written": result["written"],
-                    "findings": result["findings"], "rejected_findings": rejected})
+                    "findings": result["findings"], "rejected_findings": rejected,
+                    **({"annotations_dropped": result["annotations_dropped"]} if bot_safe else {})})
         else:
             return run_digest(args, config, state, artifacts, command, emit)
         return 0
