@@ -202,8 +202,10 @@ def _effective_graph(state, now):
 
 
 def _valid_reason(value):
-    return (isinstance(value, str) and 1 <= len(value) <= 100 and value.splitlines() == [value]
-            and not re.search(r"[<>|@\ud800-\udfff]|://|www\.", value, re.I))
+    if not isinstance(value, str) or not 1 <= len(value) <= 100:
+        return False
+    return all(text.splitlines() == [text] and not re.search(r"[<>|@\ud800-\udfff]|://|www\.", text, re.I)
+               for text in (value, signals.normalize(value)))
 
 
 class Verification:

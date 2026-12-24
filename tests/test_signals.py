@@ -124,6 +124,20 @@ def test_witness_matrix(state, graph, content, first, second, day, extra, cls, a
         assert rows[-1].trailing and rows[-1].leverage == 0
 
 
+def test_future_citation_preserves_current_witness(state, graph):
+    cite = meetings(state, (STANDUP, TODAY, "**dev-b:** 805 stuck\n**dev-c:** Agreed"),
+                    (OTHER, "2026-12-22", "**dev-i:** Later update"))
+    finding = signal_finding(cite("Later update", "dev-i", OTHER), cite("805 stuck", "dev-b"),
+                             cite("Agreed", "dev-c"), classification="blocked")
+    [signal] = load(state, graph, finding).signals
+    assert signal.current and signal.meeting_order[0] == TODAY
+    node, first, second = signal.witness
+    assert node == key(805) and first.file_id == second.file_id == STANDUP
+    assert (first.speaker_key, second.speaker_key) == ("dev-b", "dev-c")
+    [row] = [r for r in rank(graph, signal)[0] if r.inferred]
+    assert row.cls == 0 and row.signals == (signal.id,)
+
+
 def test_same_label_and_old_anchor_cannot_promote(state, graph):
     cite = meetings(state, (STANDUP, TODAY, "**Dev Example:** 805 stuck\n**dev  example:** Agreed"))
     [signal] = load(state, graph, signal_finding(cite("805 stuck"), cite("Agreed"), classification="blocked")).signals
@@ -172,10 +186,19 @@ def test_actor_only_from_verified_label_anchor(state, graph, speaker, cited):
 @pytest.mark.parametrize("word", ["done", "finished", "completed", "merged", "landed", "shipped"])
 def test_done_window(word):
     assert signals.done_word("We " + word)
+    assert not signals.done_word(f"805 isn\u2019t {word} yet")
     for negation in "not never almost nearly until once when if before wasn't".split():
         assert not signals.done_word(negation.ljust(40) + word)
         assert signals.done_word(negation.ljust(41) + word)
     assert not signals.done_word(word + "more")
+
+
+def test_negated_merge_creates_no_open_work_note(state, graph):
+    quote = "805 isn\u2019t merged yet"
+    cite = meetings(state, (STANDUP, TODAY, quote))
+    [signal] = load(state, graph, signal_finding(cite(quote), classification="on_plan")).signals
+    assert signal.anchored == (key(805),)
+    assert not rank(graph, signal)[1].notes
 
 
 def test_notes_unmapped_and_no_claim_across_quotes(state, graph):
@@ -286,6 +309,27 @@ def test_recheck_after_clipping_and_reload(state, graph):
     assert signal.explanation("summary", 5) == "mentioned in the standup"
 
 
+@pytest.mark.parametrize("action, topic", [
+    ("Merge #805", "Activation"), ("Merge #8\u200b05", "Activation"), ("Check timing", "Activation 805"),
+])
+def test_blocked_pr_named_only_by_number_filters_advice(state, graph, action, topic):
+    assert graph["prs"][key(805)]["blocked_by"] == ["D-12"]
+    cite = meetings(state, (STANDUP, TODAY, "R-111 slipped"))
+    finding = signal_finding(cite("R-111 slipped"), about=["R-111"], recommended_action=action, topic=topic,
+                             reason="merging it unblocks the gate", summary="Merge it today")
+    [signal] = load(state, graph, finding).signals
+    assert signal.explanation("reason") is None
+    assert signal.explanation("summary") == "mentioned in the standup"
+
+
+@pytest.mark.parametrize("reason", ["see https:\u200b//example.invalid", "see www\u200b.example.invalid"])
+def test_hidden_link_drops_only_reason(state, graph, reason):
+    [signal] = load(state, graph, signal_finding(meetings(state)(), reason=reason)).signals
+    stored = state.read_json(drift.REPORT)
+    assert stored["annotations_dropped"] == 1
+    assert "reason" not in stored["findings"][0] and "reason" not in signal.finding
+
+
 def test_blocked_pr_and_lost_support_filter_hidden_advice(state, graph):
     cite = meetings(state, (STANDUP, TODAY, "805 blocked\n801 blocked"))
     hidden = "mE\u200brGe #8\u200b05"
@@ -302,6 +346,20 @@ def test_blocked_pr_and_lost_support_filter_hidden_advice(state, graph):
     assert signal.finding["link_lost"] and "supports" not in signal.finding
     assert signal.wording().sentence.startswith("Confirm the status of")
     assert signal.explanation("reason") is None
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_unranked_decision_cannot_swallow_epic_witness(state, graph, explicit):
+    cite = meetings(state, (STANDUP, TODAY, "**dev-b:** R-111 blocked by D-15\n**dev-c:** Agreed"))
+    finding = signal_finding(cite("R-111 blocked by D-15", "dev-b"), cite("Agreed", "dev-c"),
+                             about=["D-15", "R-111"], classification="blocked")
+    if explicit:
+        finding["supports"] = opaque("decide:D-15")
+    [signal] = load(state, graph, finding).signals
+    assert ("supports" in signal.finding) == explicit
+    assert signal.anchored == ("D-15", "R-111") and signal.witness[0] == "R-111"
+    [row] = [r for r in rank(graph, signal)[0] if signal.id in r.signals]
+    assert row.kind == "follow-up" and row.cls == 0 and row.refs == ("R-111",)
 
 
 def test_support_counts_only_the_target_or_a_named_pr(state, graph):

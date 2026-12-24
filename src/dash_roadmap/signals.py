@@ -20,7 +20,7 @@ PREFIXES = {"D": ("decisions", "decision"), "Q": ("questions", "question"), "E":
 CLASS_ORDER = ("blocked", "slipping", "off_plan", "scope_shift", "on_plan")
 SPEAKER = re.compile(r"^\*\*([^*:\n]{2,60}):\*\*[ \t]", re.M)
 DONE = re.compile(r"\b(?:done|finished|completed|merged|landed|shipped)\b")
-NEGATION = re.compile(r"\b(?:not|never|almost|nearly|until|once|when|if|before|\w+n't)\b")
+NEGATION = re.compile(r"\b(?:not|never|almost|nearly|until|once|when|if|before|\w+n['\u2019]t)\b")
 ADVICE = re.compile(r"\b(?:pr|prs|pull|merge|merges|merged|merging|land|lands|landing|approve|approves|approving)\b")
 
 
@@ -236,7 +236,8 @@ def _witness(scoped, facts, newest):
 def make_signal(graph, finding, facts, files, newest):
     lines = sorted({f"{c.file_id}:{c.start}:{c.end}" for c in facts})
     identifier = sha256("\n".join(lines).encode()).hexdigest()[:12]
-    order = max(_meeting_order(files, c.file_id) for c in facts)
+    past = [c for c in facts if c.meeting <= graph["today"]] or facts
+    order = max(_meeting_order(files, c.file_id) for c in past)
     today = date.fromisoformat(graph["today"])
 
     def recent(day):
@@ -250,7 +251,9 @@ def make_signal(graph, finding, facts, files, newest):
     witness = (_witness(scoped, facts, newest) if current and finding["classification"] == "blocked" else None)
     snapshots = {c["pr_key"] for c in finding["citations"] if c["type"] == "snapshot"}
     touched = snapshots | (set(about) & graph["prs"].keys())
-    blocked = any(graph["prs"].get(key, {}).get("blocked_by") for key in touched)
+    named = set(re.findall(r"\d{3,}", normalize(finding["recommended_action"] + " " + finding.get("topic", ""))))
+    blocked = any(pr["blocked_by"] for key, pr in graph["prs"].items()
+                  if key in touched or str(pr["number"]) in named)
     advice = available("land", graph["coverage"])
     return Signal(identifier, finding, facts, order, anchored, current, qualifying, witness,
                   advice and not touched and not finding.get("link_lost"), not advice or blocked)
@@ -316,7 +319,7 @@ class Attachment:
         self._evidence = defaultdict(list)
         canonical = actions._canonical_logins(graph)
         lead = canonical.get((graph["release"]["lead"] or "").casefold())
-        rows = actions.order(prebatch)
+        rows = actions.order(row for row in prebatch if row.cls < 3)
         by_id = {opaque_id(row): row for row in rows}
         for signal in coalesce(signals):
             kind = signal.classification
