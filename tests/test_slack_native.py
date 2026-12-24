@@ -347,3 +347,66 @@ def test_bot_safe_never_echoes_slack_errors_or_peer_payloads(platform, state, ca
     assert cli.main(["digest", "--team", "platform", "--state-dir", root, "--post-slack", "--bot-safe"]) == 1
     output = capsys.readouterr()
     assert output.err == "" and json.loads(output.out) == {"ok": False, "error_code": "slack_error"}
+
+def test_v2_validates_all_messages_then_reports_reply_failure(state, capsys, monkeypatch):
+    from graph_fixture import (
+        FOLDER,
+        NOW,
+        meetings,
+        signal_finding,
+        signal_snapshot,
+    )
+    from test_bot_safe import root
+    from test_graph import build
+    from test_signals import load
+
+    from dash_roadmap import card, cli, slack
+
+    graph = build(monkeypatch)
+    snapshot = signal_snapshot(graph)
+    state.write_json("roadmap-state.json", snapshot)
+    load(state, graph, signal_finding(meetings(state)()))
+    monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
+    monkeypatch.setenv("DASH_ROADMAP_SLACK_CHANNEL_ID", "C" * 9)
+    monkeypatch.setenv(slack.ENV_TOKEN, "test-token")
+    monkeypatch.setattr(cli, "clock", lambda: NOW)
+    events = []
+    original = card.validate_message
+
+    def validate(payload, *, parent=False):
+        events.append(("validate", parent))
+        return original(payload, parent=parent)
+
+    def send(payload, channel, token):
+        thread = payload.get("thread_ts")
+        events.append(("send", thread))
+        if thread:
+            raise slack.SlackError("Synthetic reply error")
+        return {"ok": True, "ts": "1.2", "chars": len(payload["text"]), "channel_redacted": "C…"}
+
+    monkeypatch.setattr(card, "validate_message", validate)
+    monkeypatch.setattr(slack, "send_message", send)
+    argv = ["digest", "--card", "v2", "--team", "platform", "--state-dir", root(state),
+            "--include-drift", "--post-slack", "--bot-safe"]
+    assert cli.main(argv) == 1
+    out = capsys.readouterr()
+    result = json.loads(out.out)
+    assert not out.err and result["error_code"] == "slack_reply_failed"
+    assert result["main_posted"] and result["evidence_attempted"] and not result["evidence_posted"]
+    assert result["evidence_chunks_posted"] == 0 and not result["ok"]
+    assert events[-2:] == [("send", None), ("send", "1.2")]
+    assert ("validate", True) in events[:-2] and ("validate", False) in events[:-2]
+
+    events.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(card, "pack_thread", lambda title, entries: [{"text": title, "blocks": []}] if entries else [])
+        assert cli.main(argv) == 1
+        assert json.loads(capsys.readouterr().out) == {"ok": False, "error_code": "invalid_data"}
+        assert all(kind == "validate" for kind, _ in events)
+
+    events.clear()
+    snapshot.pop("graph")
+    state.write_json("roadmap-state.json", snapshot)
+    assert cli.main(argv) == 1
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "error_code": "invalid_data"}
+    assert events == []

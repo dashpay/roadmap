@@ -22,6 +22,7 @@ from .decisions import DECISION_ID, DECISION_SORT_KEY, status_category, trusted_
 from .drive_transcripts import FILE_ID, GOOGLE_DOC, SHA256
 from .local_config import DRIVE_FOLDER_SHAPE
 from .pr_hygiene import hygiene_degradation_reasons, timestamp
+from .register import RECORD_ID
 from .signals import meeting_date
 from .slack_blocks import (
     MAX_SECTION_CHARS,
@@ -374,6 +375,8 @@ class TrustedLink:
 
     def render(self, target, label=None):
         label = plain(self.label if label is None else label, target=target)
+        if target == "plain":
+            return label
         return f"[{label}]({self.url})" if target == "markdown" else f"<{self.url}|{label.replace('|', '｜')}>"
 
 
@@ -417,6 +420,21 @@ def hygiene_link(url):
 def decision_link(origin, identifier):
     if origin in trusted_origins(os.environ) and DECISION_ID.fullmatch(identifier):
         return TrustedLink(f"{origin}/#/d/{identifier}", identifier)
+    return None
+
+
+def register_link(origin, identifier):
+    if (origin in trusted_origins(os.environ) and isinstance(identifier, str)
+            and RECORD_ID.fullmatch(identifier)):
+        return TrustedLink(f"{origin}/#/{identifier[0].lower()}/{identifier}", identifier)
+    return None
+
+
+def register_page(origin, page):
+    pages = {"roadmap": ("/#/roadmap", "Roadmap"), "decisions": ("/", "Decisions")}
+    if origin in trusted_origins(os.environ) and page in pages:
+        path, label = pages[page]
+        return TrustedLink(origin + path, label)
     return None
 
 
