@@ -67,6 +67,7 @@ from .repo_guard import scan
 from .slack import SlackError, post_digest, post_orca_slack, slack_token
 from .state_guard import StateGuard, UnsafeStatePathError, validate_file_id
 from .sync import (
+    ACTION_COUNTS,
     GRAPH_COUNTS,
     StaleSyncWriteError,
     recompute_snapshot_for_preview,
@@ -417,7 +418,10 @@ def main(argv=None):
             result = sync(config, state, GitHubClient(allow_writes=args.apply),
                           sync_project=args.sync_project, apply=args.apply)
             counts = sync_summary(result)
-            emit(counts if bot_safe else {key: value for key, value in result.items() if key not in GRAPH_COUNTS})
+            if bot_safe:
+                emit(counts | {key: result.get(key, 0) for key in ACTION_COUNTS})
+            else:
+                emit({key: value for key, value in result.items() if key not in GRAPH_COUNTS and key not in ACTION_COUNTS})
             return EXIT_PARTIAL if counts["status"] == "partial" else 0
         elif args.command == "show":
             validate_show_filters(config, args)

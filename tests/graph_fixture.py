@@ -138,3 +138,14 @@ def world():
     feed = HygieneSnapshot(available=True, generated_at=STAMP, endpoint_timestamps=dict.fromkeys(ENDPOINTS, STAMP),
                            repo_data={REPO: {"data_as_of": STAMP}}, prs=feed_rows)
     return config(), payloads(epics=epics, decisions=decisions), live_prs, feed
+
+
+def shuffled_maps(value, rng):
+    """Copy a graph with a fresh insertion order in every map."""
+    if isinstance(value, dict):
+        keys = list(value)
+        rng.shuffle(keys)
+        return {key: shuffled_maps(value[key], rng) for key in keys}
+    if isinstance(value, list):
+        return [shuffled_maps(item, rng) for item in value]
+    return value

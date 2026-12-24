@@ -43,6 +43,21 @@ def isoformat(time):
     return time.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def nanoseconds(value):
+    """Nanoseconds since the epoch, keeping the sub-microsecond digits `datetime` drops."""
+    moment, extra = timestamp(value)
+    delta = moment - datetime(1970, 1, 1, tzinfo=UTC)
+    micros = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+    return micros * 1_000 + int(extra)
+
+
+def age_hours(generated_at, since):
+    """Whole hours a PR has spent in its stage at snapshot time, rounded down."""
+    if since is None:
+        return None
+    return (nanoseconds(generated_at) - nanoseconds(since)) // (3_600 * 10**9)
+
+
 @dataclass
 class HygieneSnapshot:
     generated_at: str | None = None
