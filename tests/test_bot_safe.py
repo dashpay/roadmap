@@ -289,3 +289,50 @@ def test_drift_bot_safe_annotation_counter(state, monkeypatch, capsys):
     assert code == 0 and data == {"ok": True, "team": "platform", "status": "ok", "dry_run": False,
                                   "written": True, "findings": 1, "rejected_findings": 0, "annotations_dropped": 1}
     assert type(data["annotations_dropped"]) is int
+
+@pytest.mark.parametrize("mode", ["--summary-only", "--post-slack"])
+def test_v2_bot_safe_keys_and_expiry(state, capsys, monkeypatch, mode):
+    from datetime import timedelta
+
+    from graph_fixture import NOW, STAMP
+    from test_graph import build
+
+    graph = build(monkeypatch)
+    graph["epics"]["R-101"]["title"] = HOSTILE
+    graph["hygiene"]["oldest_at"] = "2026-12-21T06:01:00Z"
+    state.write_json("roadmap-state.json", {"team": "platform", "generated_at": STAMP, "graph": graph})
+    monkeypatch.setattr(cli, "clock", lambda: NOW + timedelta(minutes=2))
+    monkeypatch.setenv("DASH_ROADMAP_SLACK_CHANNEL_ID", "C" * 9)
+    monkeypatch.setenv(slack.ENV_TOKEN, "test-token")
+
+    def send(payload, channel, token):
+        assert "⚪ *Unknown*" in payload["blocks"][0]["text"]["text"]
+        assert "waiting 42 h" not in json.dumps(payload)
+        return {"ok": True, "channel_redacted": "C…", "ts": "1.2", "chars": len(payload["text"])}
+
+    monkeypatch.setattr(slack, "send_message", send)
+    code, data = bot_safe(capsys, ["digest", "--card", "v2", "--team", "platform", "--state-dir", root(state), mode])
+    keys = {"ok", "team", "card", "status", "verdict", "gates_overdue", "epics_open",
+            "actions_p0", "actions_p1", "actions_p2", "signals", "signals_rejected", "warnings_count"}
+    if mode == "--post-slack":
+        keys |= {"channel_redacted", "ts", "chars", "main_posted", "evidence_attempted",
+                 "evidence_posted", "evidence_chunks_posted"}
+    assert code == 0 and data.keys() == keys
+    assert data["verdict"] == "unknown" and data["status"] == "warning"
+    assert HOSTILE not in json.dumps(data)
+
+
+@pytest.mark.parametrize("extras,reason", [
+    ([], "bot_safe_unsupported"),
+    (["--slack-blocks-file", "sample.json"], "bot_safe_unsupported"),
+    (["--preview-html", "sample.html"], "bot_safe_unsupported"),
+    (["--format", "slack"], "invalid_arguments"),
+    (["--post-orca-slack"], "invalid_arguments"),
+    (["--orca-target", "sentinel"], "invalid_arguments"),
+    (["--card-file", "sample.json"], "invalid_arguments"),
+    (["--evidence-file", "sample.md"], "invalid_arguments"),
+    (["--out-file", "sample.md"], "invalid_arguments"),
+])
+def test_v2_refuses_unsupported_modes(state, capsys, extras, reason):
+    argv = ["digest", "--card", "v2", "--team", "platform", "--state-dir", root(state), *extras]
+    assert bot_safe(capsys, argv) == (2, {"ok": False, "error_code": reason})

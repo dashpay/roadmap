@@ -10,6 +10,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from .bootstrap import bootstrap
+from .card import Card, render_card_html, visible_text
 from .config import ConfigError, load_team
 from .decisions import (
     MAX_RESPONSE_BYTES,
@@ -43,6 +44,8 @@ from .drift import (
     DriftSourceMismatchError,
     StaleDriftError,
     active_transcripts,
+    clock,
+    load_signals,
     load_verified_drift,
     run_drift,
 )
@@ -61,6 +64,7 @@ from .drive_transcripts import (
     read_cursor,
 )
 from .github_client import GitHubClient, IncompleteReadError
+from .graph import effective, valid_time
 from .local_config import SLACK_ORCA_SHAPE, LocalConfigError, checked_id, load_local
 from .pr_hygiene import hygiene_degradation_reasons, timestamp
 from .repo_guard import scan
@@ -147,6 +151,7 @@ def parser(bot_safe=False):
     options["sync"].add_argument("--sync-project", action="store_true")
     options["digest"].add_argument("--format", choices=("slack", "markdown", "json"),
                                    help="Output format (default: slack, or markdown with --out-file)")
+    options["digest"].add_argument("--card", choices=("v1", "v2"), default="v1")
     options["digest"].add_argument("--include-drift", action="store_true",
                                    help="Add re-verified findings from drift-report.json")
     delivery = options["digest"].add_mutually_exclusive_group()
@@ -196,6 +201,9 @@ def output(result):
 
 def bot_safe_supported(args):
     if args.command == "digest":
+        if args.card == "v2":
+            return (args.preview_html is None and args.slack_blocks_file is None
+                    and (args.summary_only or args.post_slack))
         return (args.preview_html is None and args.evidence_file is None and args.slack_blocks_file is None
                 and (args.summary_only or args.post_slack or args.post_orca_slack or args.out_file is not None))
     if args.command == "sync":
@@ -220,7 +228,8 @@ def digest_artifacts(args, command):
     posting = args.post_slack or args.post_orca_slack
     if args.orca_target is not None and not args.post_orca_slack:
         command.error("--orca-target requires --post-orca-slack")
-    if args.preview_html is not None and (posting or args.summary_only or args.slack_blocks_file):
+    if args.preview_html is not None and (posting or args.summary_only
+                                          or (args.card == "v1" and args.slack_blocks_file)):
         command.error("--preview-html requires offline Orca artifact mode")
     if args.preview_html is not None or args.slack_blocks_file is not None:
         if not args.state_dir:
@@ -299,6 +308,8 @@ def digest_drift(args, snapshot, state, local):
 
 
 def run_digest(args, config, state, artifacts, command, emit):
+    if args.card == "v2":
+        return run_card(args, config, state, artifacts, emit)
     snapshot = load_snapshot(state, args.team, config)
     offline = bool(args.preview_html or args.slack_blocks_file)
     if offline:
@@ -359,6 +370,67 @@ def run_digest(args, config, state, artifacts, command, emit):
     return 0
 
 
+def run_card(args, config, state, artifacts, emit):
+    snapshot = state.read_json("roadmap-state.json")
+    graph = snapshot.get("graph") if isinstance(snapshot, dict) else None
+    if (not isinstance(graph, dict) or graph.get("team") != config.team
+            or snapshot.get("team", config.team) != config.team
+            or type(graph.get("schema_version")) is not int or graph["schema_version"] != 1):
+        output({"ok": False, "error_code": "invalid_data"})
+        return 1
+    stamp = valid_time(graph.get("generated_at"))
+    if stamp is None:
+        output({"ok": False, "error_code": "invalid_data"})
+        return 1
+    now = clock() if args.post_slack or args.summary_only else stamp[0]
+    graph = effective(graph, now)
+    local = load_local(state) if args.post_slack or (args.summary_only and args.include_drift) else None
+    signal_set, active_files = None, {}
+    if args.include_drift:
+        if local is None:
+            cursor = read_cursor(state, args.team)
+            folder = cursor["folder_id"] if cursor else None
+            fingerprint = cursor["source_fingerprint"] if cursor else None
+        else:
+            folder, fingerprint = local.drive_folder, local.source_fingerprint
+        # Legacy citations can use the original snapshot fields when present.
+        source = {"epics": [], "unmapped_prs": [], **snapshot,
+                  "team": graph["team"], "generated_at": graph["generated_at"]}
+        signal_set = load_signals(source, state, folder, fingerprint, graph)
+        if signal_set.signals:
+            active_files = active_transcripts(state, args.team, folder, fingerprint)
+    card = Card(graph, config, now, signal_set, active_files)
+    counts = card.counts(signal_set)
+    if args.summary_only:
+        emit(counts)
+        return 0
+
+    parent, replies, urls = card.build()
+    if args.post_slack:
+        result = post_digest(parent, local.require_slack_channel(), slack_token(), replies)
+        if result.pop("ok"):
+            emit(counts | result)
+            return 0
+        emit(counts | result | {"ok": False})
+        return 1
+    if not artifacts:
+        output(visible_text(parent, urls))
+        return 0
+
+    contents = {}
+    if args.slack_blocks_file:
+        contents["slack_blocks_file"] = serialize_card({"parent": parent, "replies": replies})
+    if args.preview_html:
+        contents["preview_html"] = render_card_html(parent, replies, urls)
+    for name in artifacts.values():
+        with suppress(FileNotFoundError), state.open_regular(name):
+            pass
+    for key, name in artifacts.items():
+        state.write_text(name, contents[key])
+    emit(counts | {"artifacts": len(artifacts)})
+    return 0
+
+
 def main(argv=None):
     raw = sys.argv[1:] if argv is None else list(argv)
     bot_safe_requested = "--bot-safe" in raw
@@ -383,6 +455,11 @@ def main(argv=None):
             print(f"dash-roadmap: {exc}", file=sys.stderr)
         return code
 
+    if args.command == "digest" and args.card == "v2" and (
+            args.post_orca_slack or any(getattr(args, name) is not None for name in
+                                       ("card_file", "evidence_file", "out_file", "format", "orca_target"))):
+        output({"ok": False, "error_code": "invalid_arguments"})
+        return 2
     if bot_safe and not bot_safe_supported(args):
         output({"ok": False, "error_code": "bot_safe_unsupported"})
         return 2
