@@ -74,7 +74,7 @@ class HygieneSnapshot:
         return (row, None) if row is not None else (None, "missing_from_pr_hygiene")
 
 
-def hygiene_degradation_reasons(state):
+def hygiene_degradation_reasons(state, *, include_github=True):
     """Identify incomplete shared inputs that prevent trustworthy hygiene derivation."""
     hygiene = state["pr_hygiene"]
     reasons = []
@@ -90,7 +90,7 @@ def hygiene_degradation_reasons(state):
     if hygiene.get("missing_prs_exceeded", legacy_missing) is True:
         reasons.append(f"{missing} GitHub PRs missing from PR Hygiene")
     errors = len(state.get("github_read_errors", {}))
-    if errors:
+    if include_github and errors:
         reasons.append(f"{errors} incomplete GitHub reads")
     return reasons
 

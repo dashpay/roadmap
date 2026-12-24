@@ -52,6 +52,7 @@ class TeamConfig:
     epics: dict
     pr_overrides: dict
     decisions: dict = field(default_factory=dict)
+    overlay: dict = field(default_factory=dict)
 
     @property
     def repos(self):
@@ -206,8 +207,12 @@ def validate_settings(config):
 def validate_releases(data, config):
     object_keys(data, "schema_version team active_release active_gates releases epics pr_overrides")
     releases, gates, milestones = {}, {}, set()
+    overlay_gates, overlay_epics = {}, set()
+    active = string(data["active_release"])
+    active_gates = strings(data["active_gates"], nonempty=True)
+    lead = None
     for release in sequence(data["releases"]):
-        object_keys(release, "id milestone theme target_date gates", ("protocol", "branches"))
+        object_keys(release, "id milestone theme target_date gates", ("protocol", "branches", "lead"))
         release_id = string(release["id"])
         require(SLUG.fullmatch(release_id) and release_id not in releases,
                 f"Invalid or duplicate release: {release_id}")
@@ -219,18 +224,38 @@ def validate_releases(data, config):
         target_date(release["target_date"])
         if release.get("protocol") is not None:
             positive_int(release["protocol"])
+        if release_id == active or "lead" in release:
+            release_lead = release.get("lead")
+            require(isinstance(release_lead, str) and LOGIN.fullmatch(release_lead), "Invalid release lead")
+            if release_id == active:
+                lead = release_lead
+        legacy_gates = []
         for gate in sequence(release["gates"]):
-            object_keys(gate, "name target_date blocking")
+            object_keys(gate, "name target_date blocking", ("label", "epics"))
             name = string(gate["name"])
             require(name.casefold() not in {existing.casefold() for existing in gates},
                     f"Duplicate gate: {name}")
             target_date(gate["target_date"])
             require(type(gate["blocking"]) is bool, f"Invalid blocking flag: {name}")
-            gates[name] = {**gate, "release": release_id}
-        releases[release_id] = release
-    active = string(data["active_release"])
+            is_active = name in active_gates
+            require(not is_active or "label" in gate and "epics" in gate, f"Missing active gate overlay: {name}")
+            label = string(gate.get("label", name))
+            require(len(label) <= 20, f"Gate label is too long: {name}")
+            slug = re.sub(r"[^a-z0-9]+", "-", label.casefold()).strip("-")
+            gate_id = f"{release_id}/{slug}"
+            require(slug and gate_id not in overlay_gates, f"Invalid or duplicate gate ID: {gate_id}")
+            gate_epics = strings(gate.get("epics", []))
+            require(all(re.fullmatch(r"R-[1-9][0-9]{0,9}", key, re.ASCII) for key in gate_epics)
+                    and overlay_epics.isdisjoint(gate_epics), f"Invalid or duplicate gate epic: {name}")
+            overlay_epics.update(gate_epics)
+            legacy_gate = {key: value for key, value in gate.items() if key not in {"label", "epics"}}
+            legacy_gates.append(legacy_gate)
+            gates[name] = {**legacy_gate, "release": release_id}
+            overlay_gates[gate_id] = gates[name] | {
+                "id": gate_id, "label": label, "active": is_active, "epics": gate_epics,
+            }
+        releases[release_id] = {key: value for key, value in release.items() if key != "lead"} | {"gates": legacy_gates}
     require(active in releases, f"Unknown active release: {active}")
-    active_gates = strings(data["active_gates"], nonempty=True)
     require(all(gate in gates and gates[gate]["release"] == active for gate in active_gates),
             "Active gate must belong to the active release")
 
@@ -259,7 +284,7 @@ def validate_releases(data, config):
         require(key[0] in config["github"]["repos"] and key not in overrides and string(epic) in epics,
                 f"Unknown repo or epic, or duplicate PR override: {raw}")
         overrides[key] = epic
-    return releases, gates, epics, overrides
+    return releases, gates, epics, overrides, {"lead": lead, "gates": overlay_gates}
 
 
 def load_team(team, root=Path(".")):
@@ -267,7 +292,7 @@ def load_team(team, root=Path(".")):
     config = read_yaml(directory / "config.yml", team)
     release_data = read_yaml(directory / "releases.yml", team)
     validate_settings(config)
-    releases, gates, epics, overrides = validate_releases(release_data, config)
+    releases, gates, epics, overrides, overlay = validate_releases(release_data, config)
     return TeamConfig(team, config["display_name"], config["github"], config["pr_hygiene"],
                       config["project_fields"], config["status_mapping"], release_data["active_release"],
-                      release_data["active_gates"], releases, gates, epics, overrides, config["decisions"])
+                      release_data["active_gates"], releases, gates, epics, overrides, config["decisions"], overlay)

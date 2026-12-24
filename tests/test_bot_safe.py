@@ -132,7 +132,8 @@ def test_sync_exit_codes_distinguish_partial_from_fatal(state, capsys, monkeypat
                     "unmapped_prs": 2, "unknown_prs": 1, "epics": 18,
                     "github_read_errors": len(result["github_read_errors"]),
                     "decisions_available": False, "decisions_open": 0, "decisions_active_blocking": 0,
-                    "epics_overdue": 0, "epics_changed": 0}
+                    "epics_overdue": 0, "epics_changed": 0, "register_available": False,
+                    "graph_epics": 0, "graph_prs": 0, "graph_linked_prs": 0}
 
 
 @pytest.mark.parametrize("error, error_code", [(IncompleteReadError(HOSTILE), "github_incomplete_read"),

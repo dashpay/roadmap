@@ -8,13 +8,16 @@ releases:
     milestone: v5.2.0
     protocol: 16
     theme: PQAI and real-time
+    lead: shumkov
     target_date: "2026-12-15"
     gates:
-      - {name: "5.2 Testing (Dec 15)", target_date: "2026-12-15", blocking: true}
-      - {name: "5.2 Release", target_date: null, blocking: true}
-      - {name: "Core 25.0 (Jan)", target_date: "2027-01-31", blocking: false}
-      - {name: "Core 25.1 (Feb)", target_date: "2027-02-28", blocking: false}
-      - {name: Design / Unscheduled, target_date: null, blocking: false}
+      - {name: "5.2 Testing (Dec 15)", label: Testing, target_date: "2026-12-15", blocking: true,
+         epics: [R-1, R-2, R-3, R-13, R-14, R-15, R-16, R-17, R-18]}
+      - {name: "5.2 Release", label: Release, target_date: "2027-01-15", blocking: true,
+         epics: [R-10, R-12, R-25, R-32]}
+      - {name: "Core 25.0 (Jan)", label: Core 25.0, target_date: "2027-01-31", blocking: false, epics: [R-4]}
+      - {name: "Core 25.1 (Feb)", label: Core 25.1, target_date: "2027-02-28", blocking: false, epics: [R-11]}
+      - {name: Design / Unscheduled, label: Design, target_date: null, blocking: false, epics: []}
   - id: "5.3"
     branches: [v5.3-dev]
     milestone: v5.3.0
@@ -22,26 +25,26 @@ releases:
     theme: Markets and randomness
     target_date: null
     gates:
-      - {name: "5.3 (PV17)", target_date: null, blocking: true}
+      - {name: "5.3 (PV17)", label: PV17, target_date: null, blocking: true, epics: [R-8, R-9]}
   - id: "6.0"
     branches: [v6.0-dev]
     milestone: v6.0.0
     theme: Smart contracts (DashVM)
     target_date: "2027-06-30"
     gates:
-      - {name: "6.0 (DashVM)", target_date: "2027-06-30", blocking: true}
+      - {name: "6.0 (DashVM)", label: DashVM, target_date: "2027-06-30", blocking: true, epics: [R-7]}
   - id: "7.0"
     milestone: v7.0.0
     theme: Proof of Service
     target_date: null
     gates:
-      - {name: "7.0 Proof of Service", target_date: null, blocking: false}
+      - {name: "7.0 Proof of Service", label: Proof of Service, target_date: null, blocking: false, epics: [R-6]}
   - id: "8.0"
     milestone: v8.0.0
     theme: State Sync
     target_date: null
     gates:
-      - {name: "8.0 State Sync", target_date: null, blocking: false}
+      - {name: "8.0 State Sync", label: State Sync, target_date: null, blocking: false, epics: [R-5]}
 
 epics:
   - key: "5.2/pq-identity-keys"

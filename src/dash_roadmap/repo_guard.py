@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 
-FORBIDDEN_DIRS = {"state", "transcripts", "summaries", "history", "backups", "outbox"}
+FORBIDDEN_DIRS = {"state", "transcripts", "summaries", "history", "graph-history", "backups", "outbox"}
 FORBIDDEN_FILES = (
     "local.yml", "*.local.yml", "roadmap-state.json", "drive-cursor.json", "drift-report.json",
     "latest-card.json", "latest-evidence.md", "latest-preview.html", "*.card.json", "*.preview.html",

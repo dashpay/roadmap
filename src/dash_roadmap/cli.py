@@ -66,7 +66,12 @@ from .pr_hygiene import hygiene_degradation_reasons, timestamp
 from .repo_guard import scan
 from .slack import SlackError, post_digest, post_orca_slack, slack_token
 from .state_guard import StateGuard, UnsafeStatePathError, validate_file_id
-from .sync import StaleSyncWriteError, recompute_snapshot_for_preview, sync
+from .sync import (
+    GRAPH_COUNTS,
+    StaleSyncWriteError,
+    recompute_snapshot_for_preview,
+    sync,
+)
 
 # Exit codes: 0 success, 1 failure (no new snapshot for sync), 2 unsafe state path or configuration,
 # 3 sync completed and wrote a snapshot but some GitHub or PR Hygiene data was incomplete.
@@ -201,6 +206,7 @@ def sync_summary(result):
     decisions = result.get("decisions", {})
     partial = bool(hygiene_degradation_reasons(result))
     return {"team": result["team"], "status": "partial" if partial else "complete",
+            **{key: result.get(key, default) for key, default in GRAPH_COUNTS.items()},
             **{key: result[key] for key in ("open_prs", "linked_prs", "unmapped_prs", "unknown_prs", "epics")},
             "github_read_errors": len(result["github_read_errors"]),
             "decisions_available": decisions.get("available") is True,
@@ -411,7 +417,7 @@ def main(argv=None):
             result = sync(config, state, GitHubClient(allow_writes=args.apply),
                           sync_project=args.sync_project, apply=args.apply)
             counts = sync_summary(result)
-            emit(counts if bot_safe else result)
+            emit(counts if bot_safe else {key: value for key, value in result.items() if key not in GRAPH_COUNTS})
             return EXIT_PARTIAL if counts["status"] == "partial" else 0
         elif args.command == "show":
             validate_show_filters(config, args)

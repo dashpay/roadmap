@@ -28,7 +28,7 @@ ITEM = """
   content { __typename ... on DraftIssue { title } ... on Issue { id title } }
 """
 PR = f"""
-  {IDENTITY} title body baseRefName isDraft mergeable reviewDecision
+  {IDENTITY} title body baseRefName headRefName isCrossRepository isDraft mergeable reviewDecision
   author {{ login }} milestone {{ title }}
   closingIssuesReferences(first: 30) {{
     nodes {{ {IDENTITY} }}

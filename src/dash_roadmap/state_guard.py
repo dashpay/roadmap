@@ -273,10 +273,10 @@ class StateGuard:
         os.unlink(name, dir_fd=parent)
         os.fsync(parent)
 
-    def prune_history(self, keep=30):
+    def prune_history(self, keep=30, *, subdir="history"):
         """Retain the newest daily snapshots; leave non-snapshot entries alone."""
         try:
-            with self.parent(("history", "_")) as (parent, _, ancestors):
+            with self.parent((*self.relative(subdir), "_")) as (parent, _, ancestors):
                 check_ancestry(ancestors)
                 regular = []
                 for name in os.listdir(parent):
