@@ -157,7 +157,8 @@ def render_show(view):
         work = ", ".join(key for keys in epic["open"].values() for key in keys)
         lines.append(f"{epic['id']} {epic['title']} · {epic['status']} · {work or 'No known open work'}")
     for action in view["actions"]:
-        lines.append(f"P{action['cls']} {action['kind']} {action['target']} · {', '.join(action['actors'])}")
+        targets = ", ".join(member["target"] for member in action["members"]) or action["target"]
+        lines.append(f"P{action['cls']} {action['kind']} {targets} · {', '.join(action['actors'])}")
     untracked = set(view["untracked_prs"])
     for pr in view["prs"]:
         label = " (untracked)" if pr["key"] in untracked else ""

@@ -28,7 +28,7 @@ def test_http_transport_pins_origin_and_encodes_cursor(monkeypatch):
     build = Mock(return_value=opener)
     monkeypatch.setattr(decisions, "build_opener", build)
     client = decisions.DecisionsHttpClient(ORIGIN, TOKEN["DASH_ROADMAP_DECISIONS_TOKEN"], TOKEN)
-    assert client.get("/api/v1/decisions", {"cursor": "a &x=#b"}, float("inf")) == {
+    assert client.get("/api/v1/decisions", {"cursor": "a &x=#b"}, decisions.monotonic() + 30) == {
         "items": [], "nextCursor": None,
     }
     assert any(type(handler).__name__ == "RejectRedirects" for handler in build.call_args.args)
@@ -97,7 +97,7 @@ def test_rejects_truncated_http_body_with_valid_json(monkeypatch):
     monkeypatch.setattr(decisions, "build_opener", lambda *args: opener)
     client = decisions.DecisionsHttpClient(ORIGIN, TOKEN["DASH_ROADMAP_DECISIONS_TOKEN"], TOKEN)
     with pytest.raises(decisions.InvalidResponse):
-        client.get("/api/v1/decisions", None, float("inf"))
+        client.get("/api/v1/decisions", None, decisions.monotonic() + 30)
 
 
 def test_response_bounds_and_register_pagination_cap(monkeypatch):

@@ -25,7 +25,7 @@ from test_graph import build
 from test_register import read
 
 from dash_roadmap import cli, slack, sync
-from dash_roadmap.dev_workflow import load_snapshot
+from dash_roadmap.dev_workflow import load_snapshot, render_show
 from dash_roadmap.github_client import GitHubClient, IncompleteReadError
 from dash_roadmap.local_config import load_local
 from dash_roadmap.pr_hygiene import isoformat
@@ -274,6 +274,8 @@ def test_show_preserves_cross_epic_decision_batches(state, monkeypatch, capsys, 
     decisions = {row["target"]: row for row in view["actions"] if row["kind"] == "decide"}
     other = decisions["batch:decider-e:P2:other"]
     assert {row["target"] for row in other["members"]} == {f"D-{n}" for n in range(6, 12)}
+    targets = ", ".join(row["target"] for row in other["members"])
+    assert f"P2 decide {targets} · decider-e" in render_show(view).splitlines()
 
 
 def test_show_filters_batch_members_by_epic(state, monkeypatch, capsys):
