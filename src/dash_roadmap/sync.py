@@ -24,7 +24,18 @@ from .decisions import (
     status_category,
 )
 from .github_client import IncompleteReadError, key_from_node, require
+from .graph import (
+    baseline_eligible,
+    build_graph,
+    effective,
+    ensure_serializable,
+    failed_graph,
+    valid_history_parts,
+    valid_time,
+    with_history,
+)
 from .pr_hygiene import hygiene_degradation_reasons, isoformat, read_snapshot, timestamp
+from .register import read_register
 from .state_guard import HISTORY_FILE, UnsafeStatePathError
 
 TRAILER = re.compile(r"^[ \t]*Roadmap:[ \t]*([a-z0-9._/-]+)[ \t]*\r?$",
@@ -36,6 +47,8 @@ REFERENCE = re.compile(
 )
 LATE = {"late", "very-late"}
 SNAPSHOT = "roadmap-state.json"
+GRAPH_HISTORY = "graph-history"
+GRAPH_COUNTS = {"register_available": False, "graph_epics": 0, "graph_prs": 0, "graph_linked_prs": 0}
 FINISHED = {"done", "ignored"}
 
 
@@ -526,6 +539,69 @@ def apply_delta(snapshot, baseline, kind, config):
     }
 
 
+def graph_section(config, live_prs, hygiene, snapshot, now):
+    try:
+        register = read_register(config.decisions, now=now)
+        graph = build_graph(config, register, live_prs, hygiene, snapshot, now)
+        ensure_serializable(graph)
+    except Exception:
+        return failed_graph(config, now, "graph_invalid")
+    return graph
+
+
+def graph_counts(graph, now):
+    if graph is None or graph["error"] is not None:
+        return GRAPH_COUNTS
+    graph = effective(graph, now)
+    return {"register_available": graph["coverage"]["roadmap"] and graph["coverage"]["decisions"],
+            "graph_epics": len(graph["epics"]), "graph_prs": len(graph["prs"]),
+            "graph_linked_prs": sum(pr["open"] is True and pr["in_release"] is True and bool(pr["epics"])
+                                    for pr in graph["prs"].values())}
+
+
+def read_graph_history(state, graph, previous, now, warnings):
+    history = {}
+    try:
+        names = state.list_dir(GRAPH_HISTORY)
+    except (OSError, UnsafeStatePathError):
+        warnings.append("graph_history_failed")
+        names = []
+    for name in names:
+        if HISTORY_FILE.fullmatch(name):
+            try:
+                history[name[:-5]] = read_saved_snapshot(state, f"{GRAPH_HISTORY}/{name}")
+            except (OSError, UnsafeStatePathError):
+                if "graph_history_failed" not in warnings:
+                    warnings.append("graph_history_failed")
+    graph = with_history(graph, history)
+    prior = (previous or {}).get("graph")
+    if isinstance(prior, dict) and prior.get("team") == graph["team"] and isinstance(prior.get("register"), dict):
+        last_ok = prior["register"].get("last_ok_at")
+        stamp = valid_time(last_ok)
+        if stamp is not None and stamp <= (now, "000"):
+            current = valid_time(graph["register"]["last_ok_at"])
+            if current is None or stamp > current:
+                graph["register"]["last_ok_at"] = last_ok
+    kept = valid_history_parts(history.get(graph["today"]), graph["today"], graph["team"], now)
+    return graph, kept
+
+
+def write_graph_history(state, graph, kept, warnings):
+    entry = {"schema_version": 1, "team": graph["team"], "date": graph["today"], **kept}
+    if graph["register"]["last_ok_at"] is not None:
+        entry["last_ok_at"] = graph["register"]["last_ok_at"]
+    if baseline_eligible(graph):
+        entry["baseline"] = {"generated_at": graph["generated_at"], "graph": graph}
+    entry["days"] = {"generated_at": graph["generated_at"], "release": graph["release"]["id"],
+                     "values": graph["action_days"]}
+    try:
+        state.write_json(f"{GRAPH_HISTORY}/{graph['today']}.json", entry)
+        state.prune_history(keep=30, subdir=GRAPH_HISTORY)
+    except (OSError, UnsafeStatePathError, ValueError, RecursionError):
+        if "graph_history_failed" not in warnings:
+            warnings.append("graph_history_failed")
+
+
 def publish_snapshot(state, snapshot, config, warnings):
     now = snapshot_time(snapshot)
     today = now[0].date()
@@ -548,12 +624,18 @@ def publish_snapshot(state, snapshot, config, warnings):
         baseline = archive if archive is not None and weakened(archive, previous, config) else previous
         kind = "same_day"
     apply_delta(snapshot, baseline, kind, config)
+    graph = snapshot.get("graph")
+    if graph is not None:
+        graph, kept = read_graph_history(state, graph, previous, now[0], warnings)
+        snapshot["graph"] = graph
     state.write_json(SNAPSHOT, snapshot)
+    if graph is not None:
+        write_graph_history(state, graph, kept, warnings)
     try:
         if history_error is not None:
             raise history_error
         if archive is None or not weakened(archive, snapshot, config):
-            state.write_json(archive_path, snapshot)
+            state.write_json(archive_path, {key: value for key, value in snapshot.items() if key != "graph"})
         state.prune_history(keep=30)
     except UnsafeStatePathError:
         warnings.append("history_unsafe_path")
@@ -658,6 +740,9 @@ def sync(config, state, client, *, sync_project=False, apply=False, hygiene_read
                 summary_updates.append({"epic_key": record["key"], "item_id": item["id"],
                                         "value": record["pr_hygiene_summary"]})
 
+    graph = graph_section(config, live_prs, hygiene, snapshot, started_at)
+    if graph is not None:
+        snapshot["graph"] = graph
     with state.lock("sync.lock"):
         publish_snapshot(state, snapshot, config, warnings)
 
@@ -682,7 +767,7 @@ def sync(config, state, client, *, sync_project=False, apply=False, hygiene_read
         warnings.append("PR Hygiene Summary field is unavailable. Run bootstrap to review missing fields")
     return {
         "team": config.team, "github_read_errors": github_errors, "pr_hygiene": snapshot["pr_hygiene"],
-        **totals, "epics": len(epics),
+        **totals, **graph_counts(snapshot.get("graph"), started_at), "epics": len(epics),
         "decisions": {key: snapshot["decisions"][key] for key in
                       ("available", "anchors_available", "error", "open_count", "active_blocking_count")},
         "epics_overdue": snapshot["board_freshness"]["overdue_epics_count"],
