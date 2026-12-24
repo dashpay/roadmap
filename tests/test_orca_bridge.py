@@ -542,6 +542,7 @@ def test_cli_orca_failures_are_fixed_codes(state, capsys, monkeypatch):
 def search_only_drift(platform, state, monkeypatch):
     """A verified drift report and cursor bound to a drive_search source with no Drive folder."""
     snapshot = drift_fixture(platform, state)
+    monkeypatch.setattr(drift, "clock", lambda: datetime.fromisoformat(snapshot["generated_at"]))
     fingerprint = source_fingerprint(None, None, SEARCH)
     cursor = state.read_json(CURSOR) | {FOLDER_KEY: None, SOURCE_KEY: fingerprint}
     state.write_json(CURSOR, cursor)

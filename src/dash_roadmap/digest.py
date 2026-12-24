@@ -22,6 +22,7 @@ from .decisions import DECISION_ID, DECISION_SORT_KEY, status_category, trusted_
 from .drive_transcripts import FILE_ID, GOOGLE_DOC, SHA256
 from .local_config import DRIVE_FOLDER_SHAPE
 from .pr_hygiene import hygiene_degradation_reasons, timestamp
+from .signals import meeting_date
 from .slack_blocks import (
     MAX_SECTION_CHARS,
     MESSAGE_OPTIONS,
@@ -1203,13 +1204,7 @@ def standup_blocks(model, findings, focus, epics):
         return "What changed in meetings", []
 
     def recorded(citation):
-        entry = model.active_files[citation["transcript_file_id"]]
-        match = re.search(r"\b[0-9]{4}[/\-][0-9]{2}[/\-][0-9]{2}\b", entry.get("name") or "")
-        if match:
-            date = match[0].replace("/", "-")
-            if valid_timestamp(f"{date}T00:00:00Z"):
-                return date
-        return (valid_timestamp(entry.get("modified_time")) or "")[:10]
+        return meeting_date(model.active_files[citation["transcript_file_id"]])
 
     chosen = [(finding, cite) for finding, cite in documents if finding is focus] or documents
     highlight, excerpt = max(chosen, key=lambda pair: recorded(pair[1]))

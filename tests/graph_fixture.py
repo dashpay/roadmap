@@ -149,3 +149,51 @@ def shuffled_maps(value, rng):
     if isinstance(value, list):
         return [shuffled_maps(item, rng) for item in value]
     return value
+
+
+STANDUP = "standup-example"
+FOLDER = "example-folder-0001"
+SLIPPING = "The 805 activation work will not land this week"
+
+
+def meetings(guard, *entries):
+    """Seed a local cursor and return a citation builder for these documents."""
+    from hashlib import sha256
+
+    from dash_roadmap.drive_transcripts import CURSOR, empty_cursor
+
+    cursor = empty_cursor("platform", FOLDER)
+    for identifier, day, content in entries or [(STANDUP, "2026-12-21", "**Dev Example:** " + SLIPPING)]:
+        path = f"transcripts/{identifier}.txt"
+        data = content.encode()
+        guard.write_bytes(path, data)
+        cursor["files"][identifier] = {"name": f"Standup {day}", "mime_type": "text/plain",
+                                       "modified_time": STAMP, "saved_file": path,
+                                       "sha256": sha256(data).hexdigest(), "byte_size": len(data)}
+    guard.write_json(CURSOR, cursor)
+
+    def cite(quote=SLIPPING, speaker="Dev Example", identifier=STANDUP):
+        return {"type": "transcript", "transcript_file_id": identifier,
+                "transcript_sha256": cursor["files"][identifier]["sha256"], "speaker": speaker, "quote": quote}
+
+    return cite
+
+
+def report(*findings):
+    return {"schema_version": 1, "team": "platform", "snapshot_generated_at": STAMP,
+            "findings": list(findings)}
+
+
+def signal_finding(*citations, **fields):
+    return {"classification": "slipping", "summary": "Activation is late.",
+            "recommended_action": "Check the activation date.", "citations": list(citations),
+            "about": [key(805)]} | fields
+
+
+def signal_snapshot(graph):
+    pr = {"key": key(801), "title": "Example review", "stage": "ready-for-human",
+          "since": "2026-12-19T15:00:00Z", "lateness": "late", "blockers": ["reviewer"]}
+    return {"team": "platform", "generated_at": STAMP, "active_release": "5.2", "active_gates": [],
+            "epics": [{"key": "5.2/sample", "title": "Sample epic", "gate": "Testing",
+                       "status": "Open", "health": "Good", "owners": [], "linked_prs": [pr]}],
+            "unmapped_prs": [pr | {"key": key(802)}], "graph": graph}

@@ -271,3 +271,21 @@ def test_sync_action_counters_are_batched_and_bot_safe_only(state, capsys, monke
     assert cli.main(argv) == 0
     plain = capsys.readouterr()
     assert plain.err == "" and set(keys).isdisjoint(json.loads(plain.out))
+
+
+def test_drift_bot_safe_annotation_counter(state, monkeypatch, capsys):
+    from graph_fixture import FOLDER, meetings, report, signal_finding, signal_snapshot
+
+    monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
+    snapshot = signal_snapshot(None)
+    snapshot.pop("graph")
+    snapshot.update(schema_version=1, project_url=cli.load_team("platform").project_url)
+    state.write_json("roadmap-state.json", snapshot)
+    finding = signal_finding(meetings(state)(), reason=HOSTILE)
+    finding.pop("about")
+    state.write_json("candidate.json", report(finding) | {"annotations_dropped": 999})
+    code, data = bot_safe(capsys, ["drift", "--team", "platform", "--state-dir", root(state),
+                                   "--input-report", "candidate.json"])
+    assert code == 0 and data == {"ok": True, "team": "platform", "status": "ok", "dry_run": False,
+                                  "written": True, "findings": 1, "rejected_findings": 0, "annotations_dropped": 1}
+    assert type(data["annotations_dropped"]) is int
