@@ -84,7 +84,6 @@ def test_register_uses_pinned_read_only_endpoints(monkeypatch):
     (SETTINGS, {}, "unconfigured"),
     (SETTINGS, {"DASH_ROADMAP_DECISIONS_TOKEN": "invalid\nvalue"}, "unconfigured"),
     (SETTINGS | {"base_url": "https://example.invalid"}, ENV, "untrusted_origin"),
-    (SETTINGS | {"provider": "isolated_cli"}, ENV, "unsupported_provider"),
 ])
 def test_preconditions(monkeypatch, settings, env, error):
     result, requests = read(monkeypatch, payloads(), settings=settings, environ=env)

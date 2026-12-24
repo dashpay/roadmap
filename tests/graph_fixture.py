@@ -80,8 +80,8 @@ def config():
                 "5.3": {"milestone": "v5.3.0", "branches": ["next-branch"]}}
     return TeamConfig("platform", "Sample team", {"repos": {REPO: {"tracked_branches": ["release-branch"], "milestone_prefixes": []}},
                        "primary_repo": REPO},
-                      {"max_snapshot_age_hours": 3}, {}, {}, "5.2", ["Testing", "Release"],
-                      releases, {}, {}, {}, overlay={"lead": "lead-a", "gates": gates})
+                      {"max_snapshot_age_hours": 3}, "5.2", ["Testing", "Release"],
+                      releases, overlay={"lead": "lead-a", "gates": gates})
 
 
 def gh_identity(number, repo=REPO):
@@ -191,9 +191,5 @@ def signal_finding(*citations, **fields):
 
 
 def signal_snapshot(graph):
-    pr = {"key": key(801), "title": "Example review", "stage": "ready-for-human",
-          "since": "2026-12-19T15:00:00Z", "lateness": "late", "blockers": ["reviewer"]}
-    return {"team": "platform", "generated_at": STAMP, "active_release": "5.2", "active_gates": [],
-            "epics": [{"key": "5.2/sample", "title": "Sample epic", "gate": "Testing",
-                       "status": "Open", "health": "Good", "owners": [], "linked_prs": [pr]}],
-            "unmapped_prs": [pr | {"key": key(802)}], "graph": graph}
+    return {"schema_version": 2, "team": "platform", "generated_at": STAMP,
+            "active_release": "5.2", "graph": graph}

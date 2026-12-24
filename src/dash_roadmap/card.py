@@ -958,7 +958,7 @@ class Card:
                                    changes[6:], beyond[3:]], strict=True))
 
         # Take ownership of table IDs once. Subsequent trim attempts update only
-        # the pointer cell, since neither the table order nor the first five move.
+        # the pointer cell, since the table and first five rows retain their order.
         table = self.table(where_below=True)
         head, footer = self.head(), self.footer()
         while True:

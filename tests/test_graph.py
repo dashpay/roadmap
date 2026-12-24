@@ -24,15 +24,10 @@ from graph_fixture import (
 )
 from test_register import read
 
-from dash_roadmap import actions, graph, sync
-from dash_roadmap.bootstrap import milestone_actions
-from dash_roadmap.cli import sync_summary
+from dash_roadmap import graph, sync
 from dash_roadmap.config import ConfigError, validate_releases
-from dash_roadmap.dev_workflow import load_snapshot
-from dash_roadmap.digest import render
-from dash_roadmap.drift import load_verified_drift, run_drift
 from dash_roadmap.pr_hygiene import isoformat
-from dash_roadmap.state_guard import StateGuard, UnsafeStatePathError
+from dash_roadmap.state_guard import UnsafeStatePathError
 
 
 def build(monkeypatch, data=None, *, prs=None, feed=None, errors=None, cfg=None, now=NOW):
@@ -440,35 +435,13 @@ def test_delta_uses_only_known_openings_closings_and_pr_outcomes(monkeypatch):
 
 
 class OfflineGitHub:
-    def project(self, *args):
-        return {"id": "example-project"}
-
-    def fields(self, *args):
-        return []
-
-    project_items = subissues = fields
-
-    def issues(self, *args):
-        return [gh_identity(1101) | {"body": "<!-- dash-roadmap-epic: platform/5.2/sample -->",
-                                     "title": "Sample epic", "authorAssociation": "OWNER"}]
-
     def open_prs(self, repo):
-        return [live(801, closing=[gh_identity(1101)]) | {"body": "", "mergeable": "MERGEABLE", "reviewDecision": "APPROVED"}]
+        return [live(801, closing=[gh_identity(1101)])]
 
 
 def run_sync(monkeypatch, state, data, now=NOW, *, hygiene_ok=True):
     cfg, _, _, feed = world()
-    gates = {gate["name"]: {field: gate[field] for field in ("name", "target_date", "blocking", "release")}
-             for gate in cfg.overlay["gates"].values()}
-    cfg = replace(cfg, github=cfg.github | {"org": "example-org", "project_number": 33,
-                                          "trusted_author_associations": ["OWNER"]},
-                  pr_hygiene=cfg.pr_hygiene | {"dashboard_url": "https://hygiene.example.invalid/"},
-                  gates=gates, project_fields={"status": "Status", "release_gate": "Gate", "health": "Health",
-                                               "pr_hygiene_summary": "Summary"},
-                  status_mapping={"done": ["Done"], "ignored": ["Ignored"], "todo": ["Todo"],
-                                  "in_review": ["Review"], "in_progress": ["In progress"]},
-                  epics={"5.2/sample": {"key": "5.2/sample", "title": "Sample epic", "release": "5.2",
-                                       "gate": "Testing", "owners": ["dev-b"]}})
+    cfg = replace(cfg, pr_hygiene=cfg.pr_hygiene | {"dashboard_url": "https://hygiene.example.invalid/"})
     feed.available = hygiene_ok
     register, _ = read(monkeypatch, data)
     monkeypatch.setattr(sync, "read_register", lambda *args, **kwargs: register)
@@ -504,81 +477,6 @@ def test_history_independent_writes_and_first_day_last_success(monkeypatch, stat
     assert state.read_json(sync.SNAPSHOT)["graph"]["delta"]["baseline_at"] is None
 
 
-def drift_and_digest(state, cfg):
-    snapshot = load_snapshot(state, cfg.team, cfg)
-    finding = {"classification": "slipping", "summary": "Sample review is taking longer",
-               "recommended_action": "Check the sample review",
-               "citations": [{"type": "snapshot", "pr_key": key(801), "stage": "ready-for-human", "age_hours": 42}]}
-    candidate = {"schema_version": 1, "team": cfg.team, "snapshot_generated_at": STAMP, "findings": [finding]}
-    state.write_json("candidate.json", candidate)
-    report = run_drift(snapshot, state, folder="sample-folder", input_report="candidate.json", now=NOW)
-    assert report["findings"] == 1 and report["rejected_findings"] == []
-    digest = render(snapshot, dashboard_url=cfg.pr_hygiene["dashboard_url"],
-                    drift=load_verified_drift(snapshot, state, "sample-folder"))
-    assert "Sample review is taking longer" in digest
-    return report, state.read_bytes("drift-report.json"), digest
-
-
-@pytest.mark.parametrize("v2", ["success", "bad endpoint", "builder raises", "ranking raises", "unencodable"])
-def test_v1_end_to_end_isolation(monkeypatch, tmp_path, v2):
-    reference = StateGuard(tmp_path / "reference", "platform")
-    actual = StateGuard(tmp_path / "actual", "platform")
-    data = payloads(epics=[epic(101, items=[item(801, "pullRequest")])])
-    with monkeypatch.context() as patch:
-        patch.setattr(sync, "graph_section", lambda *args, **kwargs: None)
-        run_sync(patch, reference, data, NOW - timedelta(hours=1))
-        reference_result, cfg = run_sync(patch, reference, data)
-    run_sync(monkeypatch, actual, data, NOW - timedelta(hours=1))
-    path = f"graph-history/{NOW.date()}.json"
-    before = actual.read_json(path)
-    build_graph = sync.build_graph
-
-    def broken_builder(*args, **kwargs):
-        if v2 == "builder raises":
-            raise RuntimeError("Synthetic failure")
-        return build_graph(*args, **kwargs) | {"unencodable": "\ud800"}
-
-    if v2 in {"builder raises", "unencodable"}:
-        monkeypatch.setattr(sync, "build_graph", broken_builder)
-    if v2 == "ranking raises":
-        def broken_candidates(*args):
-            raise RuntimeError("Synthetic ranking failure")
-
-        monkeypatch.setattr(actions, "candidates", broken_candidates)
-    if v2 == "bad endpoint":
-        data["questions"] = {}
-    actual_result, _ = run_sync(monkeypatch, actual, data)
-    graph_data = actual.read_json(sync.SNAPSHOT)["graph"]
-    baseline = reference.read_json(sync.SNAPSHOT)
-    baseline.pop("graph", None)
-    snapshot = actual.read_json(sync.SNAPSHOT)
-    snapshot.pop("graph")
-    assert snapshot == baseline
-    assert drift_and_digest(actual, cfg) == drift_and_digest(reference, cfg)
-    v1_archive = f"history/{NOW.date()}.json"
-    assert actual.read_bytes(v1_archive) == reference.read_bytes(v1_archive)
-    assert "graph" not in actual.read_json(v1_archive)
-    counts = sync_summary(actual_result)
-    prior_counts = sync_summary(reference_result)
-    assert {k: v for k, v in counts.items() if not k.startswith("graph_") and k != "register_available"} == {
-        k: v for k, v in prior_counts.items() if not k.startswith("graph_") and k != "register_available"
-    }
-    if v2 in {"builder raises", "ranking raises", "unencodable"}:
-        assert graph_data["error"] == "graph_invalid"
-        archived = actual.read_json(path)
-        assert archived["baseline"] == before["baseline"]
-        assert archived["last_ok_at"] == before["last_ok_at"]
-        assert archived["days"]["values"] == before["days"]["values"] == graph_data["action_days"]
-        assert before["days"]["values"]
-        assert [actual_result[key] for key in ("actions_p0", "actions_p1", "actions_p2")] == [0, 0, 0]
-        assert counts["graph_epics"] == counts["graph_prs"] == counts["graph_linked_prs"] == 0
-        assert counts["register_available"] is False
-    else:
-        assert graph_data["error"] is None and counts["register_available"] is True
-        assert graph_data["coverage"]["questions"] == (v2 == "success")
-        assert counts["graph_epics"] == counts["graph_prs"] == counts["graph_linked_prs"] == 1
-
-
 @pytest.mark.parametrize("failure", ["lock", "unsafe", "publish", "graph history"])
 def test_publish_boundaries(monkeypatch, state, failure):
     if failure == "lock":
@@ -608,25 +506,20 @@ def test_publish_boundaries(monkeypatch, state, failure):
         assert not (state.team_root / sync.SNAPSHOT).exists()
 
 
-def test_overlay_validation_and_bootstrap_isolation(platform):
+def test_overlay_validation():
     data = {"schema_version": 1, "team": "platform", "active_release": "1", "active_gates": ["Sample"],
             "releases": [{"id": "1", "milestone": "v1", "theme": "Example", "target_date": "2027-05-10",
                           "lead": "lead-a", "gates": [
                               {"name": "Sample", "label": "Core 1", "target_date": None, "blocking": True,
                                "epics": ["R-101"]},
-                              {"name": "Later (draft)", "target_date": None, "blocking": False}]}],
-            "epics": [], "pr_overrides": {}}
-    releases, gates, _, _, overlay = validate_releases(data, {"status_mapping": {}, "github": {"repos": {}}})
+                              {"name": "Later (draft)", "target_date": None, "blocking": False}]}]}
+    releases, overlay = validate_releases(data)
     assert overlay["gates"]["1/later-draft"]["label"] == "Later (draft)"
     assert overlay["gates"]["1/core-1"]["active"] is True
-    assert "lead" not in releases["1"] and all(
-        not ({"epics", "label"} & gate.keys()) for gate in [*gates.values(), *releases["1"]["gates"]]
-    )
-    legacy = replace(platform, releases=releases, gates=gates)
-    assert milestone_actions(legacy, {}, True) == milestone_actions(replace(legacy, overlay=overlay), {}, True)
+    assert releases["1"]["milestone"] == "v1"
     data["releases"][0]["gates"][1]["label"] = "Core-1"
     with pytest.raises(ConfigError):
-        validate_releases(data, {"status_mapping": {}, "github": {"repos": {}}})
+        validate_releases(data)
 
 
 def test_shipped_active_gate_membership(platform):
@@ -638,7 +531,7 @@ def test_shipped_active_gate_membership(platform):
         "Release": {f"R-{n}" for n in (10, 12, 25, 32)},
     }
     assert active["Release"]["target_date"] == "2027-01-15"
-    assert platform.releases["5.2"]["target_date"] == "2026-12-15"
+    assert platform.releases["5.2"]["target_date"] == "2027-01-15"
 
 
 def test_graph_history_uses_guarded_paths(monkeypatch, state, tmp_path):

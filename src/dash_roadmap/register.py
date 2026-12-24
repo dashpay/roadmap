@@ -311,8 +311,6 @@ def read_register(settings, *, environ=None, now=None) -> dict:
         return unread_register("register_disabled")
     if origin not in trusted_origins(environ):
         return unread_register("register_untrusted_origin")
-    if settings.get("provider", "http") != "http":
-        return unread_register("register_unsupported_provider")
     token = environ.get("DASH_ROADMAP_DECISIONS_TOKEN", "")
     if not isinstance(token, str) or not VISIBLE_ASCII.fullmatch(token):
         return unread_register("register_unconfigured")

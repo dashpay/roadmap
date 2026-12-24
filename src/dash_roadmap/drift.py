@@ -46,7 +46,7 @@ REPORT_SOURCE_KEY = "source_fingerprint"
 CLASSIFICATIONS = ("on_plan", "slipping", "blocked", "off_plan", "scope_shift")
 LABELS = dict(zip(CLASSIFICATIONS, ("On plan", "Slipping", "Blocked", "Off plan", "Scope shift")))
 FINDING_KEYS = {"classification", "summary", "recommended_action", "citations"}
-OPTIONAL_KEYS = {"epic_key", "about", "supports", "topic", "reason", "link_lost"}
+OPTIONAL_KEYS = {"about", "supports", "topic", "reason", "link_lost"}
 SNAPSHOT_KEYS = {"type", "pr_key", "stage", "age_hours"}
 TRANSCRIPT_KEYS = {"type", "transcript_file_id", "transcript_sha256", "speaker", "quote"}
 MAX_FINDINGS = 50
@@ -96,16 +96,6 @@ class CitationError(ValueError):
     """A single finding failed verification; the message is the rejection reason."""
 
 
-def snapshot_prs(state):
-    prs = {}
-    for epic in state["epics"]:
-        for pr in epic["linked_prs"]:
-            prs.setdefault(pr["key"], pr)
-    for pr in state["unmapped_prs"]:
-        prs.setdefault(pr["key"], pr)
-    return prs
-
-
 def snapshot_age(generated_at, since):
     """`age_hours` for a snapshot PR; an unparseable timestamp means the age is unknown."""
     try:
@@ -148,13 +138,16 @@ def verify_snapshot_citation(citation, state, prs):
     pr = prs.get(key) if isinstance(key, str) else None
     if pr is None:
         raise CitationError(f"snapshot citation PR {key!r} is not in the roadmap snapshot")
-    if citation["stage"] != pr["stage"]:
+    hygiene = pr["hygiene"]
+    if hygiene is None or "stage" not in hygiene:
+        raise CitationError("snapshot citation refers to a masked or unavailable PR stage")
+    if citation["stage"] != hygiene["stage"]:
         raise CitationError(f"snapshot citation stage for {key} does not match the snapshot")
-    expected = snapshot_age(state["generated_at"], pr["since"])
+    expected = snapshot_age(state["generated_at"], hygiene["since"])
     cited = citation["age_hours"]
     if (cited is not None and type(cited) is not int) or cited != expected:
         raise CitationError(f"snapshot citation age_hours for {key} does not match the snapshot")
-    return {"type": "snapshot", "pr_key": key, "stage": pr["stage"], "age_hours": expected}
+    return {"type": "snapshot", "pr_key": key, "stage": hygiene["stage"], "age_hours": expected}
 
 
 def verify_transcript_citation(citation, transcript):
@@ -211,11 +204,8 @@ def _valid_reason(value):
 class Verification:
     """Share the exact prompt allowlist and keep derived evidence out of the stored report."""
 
-    def __init__(self, graph, *, legacy=False):
+    def __init__(self, graph):
         self.graph = graph
-        self.legacy = legacy
-        self.old = bool(graph and not graph["error"] and graph["hygiene"]["code"] == "snapshot_old")
-        self.masked = bool(graph and not graph["error"] and (self.old or not graph["coverage"]["hygiene"]))
         rows = _prompt_rows(graph)
         self.view = register_view(graph, rows=rows)
         self.nodes = {n["id"] for n in self.view["nodes"]}
@@ -234,8 +224,6 @@ class Verification:
         self.newest = signals.newest_meeting(files, self.graph["today"]) if self.graph else None
 
     def annotate(self, finding, result, transcript):
-        if self.legacy:
-            return
         lost = finding.get("link_lost", False) is not False
         if "about" in finding:
             value = finding["about"]
@@ -283,7 +271,7 @@ class Verification:
             self.items.append(signals.make_signal(self.graph, result, facts, self.files, self.newest))
 
 
-def verify_finding(finding, state, prs, transcript, *, verification=None):
+def verify_finding(finding, state, transcript, verification):
     if not isinstance(finding, dict):
         raise CitationError("finding must be an object")
     unknown = finding.keys() - FINDING_KEYS - OPTIONAL_KEYS
@@ -295,25 +283,16 @@ def verify_finding(finding, state, prs, transcript, *, verification=None):
     result = {"classification": finding["classification"],
               "summary": text(finding["summary"], "summary", MAX_SUMMARY),
               "recommended_action": text(finding["recommended_action"], "recommended_action", MAX_ACTION)}
-    if "epic_key" in finding:
-        epic_key = finding["epic_key"]
-        if not isinstance(epic_key, str) or epic_key not in {epic["key"] for epic in state["epics"]}:
-            raise CitationError("finding epic_key is not in the roadmap snapshot")
-        result["epic_key"] = finding["epic_key"]
     citations = finding["citations"]
     if not isinstance(citations, list) or not citations:
         raise CitationError("finding has no citations")
     if len(citations) > MAX_CITATIONS:
         raise CitationError(f"finding has more than {MAX_CITATIONS} citations")
-    if verification is None:
-        verification = Verification(_effective_graph(state, clock()))
-        transcript = functools.cache(transcript)
     verified = []
     for citation in citations:
         kind = citation.get("type") if isinstance(citation, dict) else None
         if kind == "snapshot":
-            if verification.masked:
-                raise CitationError("snapshot citation refers to a masked PR stage")
+            prs = verification.graph["prs"] if verification.graph else {}
             verified.append(verify_snapshot_citation(citation, state, prs))
         elif kind == "transcript":
             verified.append(verify_transcript_citation(citation, transcript))
@@ -325,7 +304,7 @@ def verify_finding(finding, state, prs, transcript, *, verification=None):
 
 
 def verify_drift_report(candidate, state, read_transcript, *, now=None, verification=None):
-    """Return a verified report; failing findings move to `rejected_findings` with a reason."""
+    """Return verified findings and reasons for rejections."""
     if not isinstance(candidate, dict):
         raise DriftError("Drift report must be a JSON object")
     if type(candidate.get("schema_version")) is not int or candidate["schema_version"] != 1:
@@ -340,19 +319,14 @@ def verify_drift_report(candidate, state, read_transcript, *, now=None, verifica
     now = now or clock()
     if verification is None:
         verification = Verification(_effective_graph(state, now))
-    prs, cache = snapshot_prs(state), {}
-
-    def transcript(identifier):
-        if identifier not in cache:
-            cache[identifier] = read_transcript(identifier)
-        return cache[identifier]
+    transcript = functools.cache(read_transcript)
 
     accepted, rejected = [], []
     for index, finding in enumerate(findings):
         try:
             if index >= MAX_FINDINGS:
                 raise CitationError(f"report exceeds {MAX_FINDINGS} findings")
-            accepted.append(verify_finding(finding, state, prs, transcript, verification=verification))
+            accepted.append(verify_finding(finding, state, transcript, verification))
         except CitationError as exc:
             rejected.append(rejection(index, finding, exc))
     return {"schema_version": 1, "team": state["team"], "snapshot_generated_at": state["generated_at"],
@@ -435,17 +409,9 @@ def _reload(state, guard, folder, fingerprint, verification):
     except DriftError:
         return VerifiedDrift([], ["drift report is invalid; drift omitted"], 0)
     warnings = []
-    earlier = report.get("rejected_findings") if verification.legacy else None
-    earlier = len(earlier) if isinstance(earlier, list) else 0
-    if earlier:
-        warnings.append(f"{earlier} drift findings were rejected during analysis")
     if result["rejected_findings"]:
         warnings.append(f"{len(result['rejected_findings'])} drift findings failed re-verification and were omitted")
-    return VerifiedDrift(result["findings"], warnings, earlier + len(result["rejected_findings"]))
-
-
-def load_verified_drift(state, guard, folder, fingerprint=None):
-    return _reload(state, guard, folder, fingerprint, Verification(None, legacy=True))
+    return VerifiedDrift(result["findings"], warnings, len(result["rejected_findings"]))
 
 
 class SignalSet(NamedTuple):
@@ -592,7 +558,6 @@ on plan, slipping, blocked, off plan, or where scope shifted. Write in English.
 Reply with exactly one JSON object and nothing else:
 {"schema_version": 1, "team": "<team>", "snapshot_generated_at": "<generated_at>", "findings": [
   {"classification": "on_plan|slipping|blocked|off_plan|scope_shift",
-   "epic_key": "<optional epic key from the snapshot>",
    "summary": "<one sentence>", "recommended_action": "<one sentence>",
    "citations": [<citation>, ...]}]}
 
@@ -699,19 +664,19 @@ def register_view(graph, *, rows=None):
     return view
 
 
-def prompt_state(state):
-    def pr_view(pr):
-        return {"pr_key": pr["key"], "title": pr["title"], "stage": pr["stage"],
-                "age_hours": snapshot_age(state["generated_at"], pr["since"]), "lateness": pr.get("lateness"),
-                "blockers": pr.get("blockers", []), "author": pr.get("author")}
-    return {
-        "team": state["team"], "generated_at": state["generated_at"],
-        "active_release": state["active_release"], "active_gates": state["active_gates"],
-        "epics": [{"epic_key": epic["key"], "title": epic["title"], "gate": epic["gate"], "status": epic["status"],
-                   "health": epic["health"], "owners": epic["owners"],
-                   "linked_prs": [pr_view(pr) for pr in epic["linked_prs"]]} for epic in state["epics"]],
-        "unmapped_prs": [pr_view(pr) for pr in state["unmapped_prs"]],
-    }
+def prompt_state(state, graph):
+    prs = []
+    for key, pr in sorted((graph or {}).get("prs", {}).items()):
+        row = {"pr_key": key, "title": pr["title"], "author": pr["author"], "open": pr["open"], "epics": pr["epics"]}
+        hygiene = pr["hygiene"]
+        if hygiene is not None:
+            row.update(stage=hygiene["stage"], age_hours=snapshot_age(state["generated_at"], hygiene["since"]),
+                       lateness=hygiene["lateness"])
+        prs.append(row)
+    epics = [{"id": key, "title": epic["title"], "gate": epic["gate"], "status": epic["status"],
+              "open": epic["open"]} for key, epic in sorted((graph or {}).get("epics", {}).items())]
+    return {"team": state["team"], "generated_at": state["generated_at"],
+            "active_release": state["active_release"], "epics": epics, "prs": prs}
 
 
 def prompt_transcripts(guard, allowed):
@@ -741,17 +706,7 @@ def build_prompt(state, transcripts, *, now=None, verification=None):
     if any(boundary in content for *_, content in transcripts):
         raise DriftError("Transcript collides with the prompt boundary; retry")
     verification = verification or Verification(_effective_graph(state, now or clock()))
-    projection = prompt_state(state)
-    if verification.masked:
-        prs = list(projection["unmapped_prs"])
-        for epic in projection["epics"]:
-            prs.extend(epic["linked_prs"])
-            if verification.old:
-                del epic["status"], epic["health"]
-        for pr in prs:
-            for field in ("stage", "age_hours", "lateness", "blockers"):
-                del pr[field]
-    blocks = [("untrusted_github_state", inert_json(projection))]
+    blocks = [("untrusted_github_state", inert_json(prompt_state(state, verification.graph)))]
     if verification.view["nodes"]:
         blocks.append(("untrusted_register", inert_json(verification.view)))
     parts = []

@@ -273,7 +273,7 @@ class StateGuard:
         os.unlink(name, dir_fd=parent)
         os.fsync(parent)
 
-    def prune_history(self, keep=30, *, subdir="history"):
+    def prune_history(self, keep=30, *, subdir="history", protected=None):
         """Retain the newest daily snapshots; leave non-snapshot entries alone."""
         try:
             with self.parent((*self.relative(subdir), "_")) as (parent, _, ancestors):
@@ -284,13 +284,14 @@ class StateGuard:
                         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
                         if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                             regular.append(name)
+                # A clock correction can put an active delivery claim behind newer dates.
+                if protected in regular:
+                    regular.remove(protected)
+                    keep -= 1
                 for name in sorted(regular, reverse=True)[max(0, keep):]:
                     self.unlink_regular(parent, name, ancestors)
         except FileNotFoundError:
             pass
-
-    def bootstrap_lock(self):
-        return self.lock("bootstrap.lock")
 
     @contextmanager
     def lock(self, filename):

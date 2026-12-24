@@ -149,6 +149,7 @@ def test_drive_id_in_yaml_sequence_item(gap):
 
 
 @pytest.mark.parametrize("name", ["x/a.sqlite3", "x/.env.production", "state/path", "x/history/a",
+                                  "x/delivery/2026-12-21.json",
                                   "backups/plan.json", "transcripts/a", "summaries/a", "x/local.yml",
                                   "a.local.yml", "roadmap-state.json", "drive-cursor.json", "drift-report.json",
                                   "a.vtt", "a.srt", "a.bak"])

@@ -7,35 +7,18 @@ import os
 import subprocess
 import sys
 from contextlib import suppress
+from datetime import UTC
 from pathlib import Path
 
-from .bootstrap import bootstrap
 from .card import Card, render_card_html, visible_text
 from .config import ConfigError, load_team
-from .decisions import (
-    MAX_RESPONSE_BYTES,
-    decode_json,
-    parse_anchors,
-    parse_decision,
-    trusted_origins,
-)
 from .dev_workflow import (
-    COMMANDS,
     add_arguments,
-    link_pr,
+    developer_state_dir,
     load_snapshot,
-    move,
+    render_show,
     show,
     validate_show_filters,
-)
-from .digest import (
-    DigestModel,
-    render,
-    render_orca_card,
-    render_preview_html,
-    render_slack_blocks,
-    serialize_card,
-    summary,
 )
 from .drift import (
     DataOnlyLLM,
@@ -46,7 +29,6 @@ from .drift import (
     active_transcripts,
     clock,
     load_signals,
-    load_verified_drift,
     run_drift,
 )
 from .drive_transcripts import (
@@ -65,27 +47,20 @@ from .drive_transcripts import (
 )
 from .github_client import GitHubClient, IncompleteReadError
 from .graph import effective, valid_time
-from .local_config import SLACK_ORCA_SHAPE, LocalConfigError, checked_id, load_local
-from .pr_hygiene import hygiene_degradation_reasons, timestamp
+from .local_config import LocalConfigError, load_local
+from .pr_hygiene import isoformat
 from .repo_guard import scan
-from .slack import SlackError, post_digest, post_orca_slack, slack_token
+from .slack import SlackError, post_digest, slack_token
 from .state_guard import StateGuard, UnsafeStatePathError, validate_file_id
-from .sync import (
-    ACTION_COUNTS,
-    GRAPH_COUNTS,
-    StaleSyncWriteError,
-    recompute_snapshot_for_preview,
-    sync,
-)
+from .sync import ACTION_COUNTS, GRAPH_COUNTS, StaleSyncWriteError, sync
 
 # Exit codes: 0 success, 1 failure (no new snapshot for sync), 2 unsafe state path or configuration,
-# 3 sync completed and wrote a snapshot but some GitHub or PR Hygiene data was incomplete.
+# 3 sync wrote a snapshot with incomplete inputs or an unavailable graph.
 EXIT_PARTIAL = 3
 DEFAULT_STATE_DIR = "~/.dash-roadmap"
-PREVIEW_DECISIONS = "preview-decisions.json"
 RESERVED_STATE_FILES = {"roadmap-state.json", "drift-report.json", "drive-cursor.json", "local.yml",
-                        "bootstrap.lock", "drive-transcripts.lock", "sync.lock", PREVIEW_DECISIONS}
-OUT_FILE_SUFFIXES = (".md", ".txt")
+                        "bootstrap.lock", "drive-transcripts.lock", "sync.lock", "preview-decisions.json"}
+DELIVERY_DIR = "delivery"
 # Ordered most specific first; `--bot-safe` reports only these codes.
 ERROR_CODES = (
     (UnsafeStatePathError, "unsafe_state_path"),
@@ -127,31 +102,21 @@ def parser(bot_safe=False):
     command = (BotSafeParser if bot_safe else argparse.ArgumentParser)(prog="dash-roadmap", allow_abbrev=False)
     commands = command.add_subparsers(dest="command", required=True)
     options = {}
-    for name, help_ in ({
-        "bootstrap": "Plan canonical Project fields, milestones, and epics",
+    for name, help_ in {
         "sync": "Write a roadmap snapshot from GitHub and PR Hygiene",
         "digest": "Render a local snapshot",
         "fetch-transcripts": "Mirror new meeting transcripts from the private Google Drive folder, "
                              "Google Docs attached to matching Calendar events, and Drive search",
         "drift": "Verify evidence-grounded drift findings against the local snapshot",
-    } | COMMANDS).items():
+        "show": "Show release gates, epics, and developer queues",
+    }.items():
         sub = commands.add_parser(name, help=help_, allow_abbrev=False)
         sub.add_argument("--team", required=True)
         sub.add_argument("--state-dir", default=None)
         sub.add_argument("--bot-safe", action="store_true",
                          help="Print only fixed status/error codes and integer counts; keep stderr empty")
         options[name] = sub
-    add_arguments(options)
-    for name in ("bootstrap", "sync"):
-        options[name].add_argument("--apply", action="store_true", help="Enable the requested GitHub mutations")
-    options["bootstrap"].add_argument("--archive-plan", help="Reviewed JSON plan inside the team state directory")
-    options["bootstrap"].add_argument("--write-archive-plan", metavar="FILE",
-                                      help="Write a JSON candidate plan under the team's backups directory")
-    options["bootstrap"].add_argument("--update-due-dates", action="store_true")
-    options["sync"].add_argument("--sync-project", action="store_true")
-    options["digest"].add_argument("--format", choices=("slack", "markdown", "json"),
-                                   help="Output format (default: slack, or markdown with --out-file)")
-    options["digest"].add_argument("--card", choices=("v1", "v2"), default="v1")
+    add_arguments(options["show"])
     options["digest"].add_argument("--include-drift", action="store_true",
                                    help="Add re-verified findings from drift-report.json")
     delivery = options["digest"].add_mutually_exclusive_group()
@@ -159,16 +124,8 @@ def parser(bot_safe=False):
                           help="Print only a status code and integer counts (no untrusted text)")
     delivery.add_argument("--post-slack", action="store_true",
                           help="Post the Slack digest to slack.channel_id and print only delivery status")
-    delivery.add_argument("--out-file", metavar="FILENAME",
-                          help="Write the rendered digest to FILENAME (.md or .txt) in the team state directory "
-                               "and print only its status and size")
-    delivery.add_argument("--post-orca-slack", action="store_true",
-                          help="Post a card and evidence thread to the configured Orca Slack target")
-    delivery.add_argument("--card-file", metavar="FILENAME", help="Write an Orca card JSON file")
     delivery.add_argument("--slack-blocks-file", metavar="FILENAME", help="Write offline native Slack parent and replies")
-    options["digest"].add_argument("--evidence-file", metavar="FILENAME", help="Write the evidence thread Markdown")
     options["digest"].add_argument("--preview-html", metavar="FILENAME", help="Write an offline HTML preview")
-    options["digest"].add_argument("--orca-target", help="Override the Orca Slack target for a human run")
     options["fetch-transcripts"].add_argument("--dry-run", action="store_true",
                                               help="Count files to fetch without downloading or moving the cursor")
     options["fetch-transcripts"].add_argument("--reset-cursor", action="store_true",
@@ -201,36 +158,20 @@ def output(result):
 
 def bot_safe_supported(args):
     if args.command == "digest":
-        if args.card == "v2":
-            return (args.preview_html is None and args.slack_blocks_file is None
-                    and (args.summary_only or args.post_slack))
-        return (args.preview_html is None and args.evidence_file is None and args.slack_blocks_file is None
-                and (args.summary_only or args.post_slack or args.post_orca_slack or args.out_file is not None))
-    if args.command == "sync":
-        return not args.sync_project
-    return args.command in {"fetch-transcripts", "drift"}
+        return (args.preview_html is None and args.slack_blocks_file is None
+                and (args.summary_only or args.post_slack))
+    return args.command in {"sync", "fetch-transcripts", "drift"}
 
 
 def sync_summary(result):
-    decisions = result.get("decisions", {})
-    partial = bool(hygiene_degradation_reasons(result))
-    return {"team": result["team"], "status": "partial" if partial else "complete",
-            **{key: result.get(key, default) for key, default in GRAPH_COUNTS.items()},
-            **{key: result[key] for key in ("open_prs", "linked_prs", "unmapped_prs", "unknown_prs", "epics")},
-            "github_read_errors": len(result["github_read_errors"]),
-            "decisions_available": decisions.get("available") is True,
-            "decisions_open": decisions.get("open_count", 0),
-            "decisions_active_blocking": decisions.get("active_blocking_count", 0),
-            "epics_overdue": result.get("epics_overdue", 0), "epics_changed": result.get("epics_changed", 0)}
+    return {"team": result["team"], "status": result["status"], "open_prs": result["open_prs"],
+            "unknown_prs": result["unknown_prs"], "github_read_errors": len(result["github_read_errors"]),
+            **{key: result[key] for key in (*GRAPH_COUNTS, *ACTION_COUNTS)}}
 
 
 def digest_artifacts(args, command):
-    posting = args.post_slack or args.post_orca_slack
-    if args.orca_target is not None and not args.post_orca_slack:
-        command.error("--orca-target requires --post-orca-slack")
-    if args.preview_html is not None and (posting or args.summary_only
-                                          or (args.card == "v1" and args.slack_blocks_file)):
-        command.error("--preview-html requires offline Orca artifact mode")
+    if args.preview_html is not None and (args.post_slack or args.summary_only):
+        command.error("--preview-html requires an offline digest")
     if args.preview_html is not None or args.slack_blocks_file is not None:
         if not args.state_dir:
             raise UnsafeStatePathError("Offline preview requires an explicit isolated --state-dir")
@@ -238,18 +179,9 @@ def digest_artifacts(args, command):
         preview = Path(args.state_dir).expanduser().resolve()
         if Path(str(preview).casefold()).is_relative_to(Path(str(live).casefold())):
             raise UnsafeStatePathError("Offline preview requires an isolated state root")
-    if args.evidence_file is not None and not any(
-            option is not None for option in (args.out_file, args.card_file, args.preview_html)):
-        command.error("--evidence-file requires --out-file, --card-file, or --preview-html")
-    if posting and args.format not in (None, "slack"):
-        command.error("Slack posting uses the Slack format")
-    if args.out_file is not None and args.format == "json":
-        command.error("--out-file writes the markdown or slack format")
     artifacts = {}
     seen = set(RESERVED_STATE_FILES)
-    for key, suffixes in (("out_file", OUT_FILE_SUFFIXES), ("card_file", (".json",)),
-                          ("evidence_file", OUT_FILE_SUFFIXES), ("preview_html", (".html",)),
-                          ("slack_blocks_file", (".json",))):
+    for key, suffixes in (("preview_html", (".html",)), ("slack_blocks_file", (".json",))):
         name = getattr(args, key)
         if name is None:
             continue
@@ -261,129 +193,44 @@ def digest_artifacts(args, command):
     return artifacts
 
 
-def preview_snapshot(snapshot, config, state):
-    """Read an optional static Decisions fixture from the isolated state root."""
+class DeliveryAlreadyAttempted(ValueError):
+    """A delivery claim already exists for the current UTC date."""
+
+
+def deliver_card(state, parent, channel, token, replies):
+    claim = None
+    marker = None
+    outcome = "uncertain"
+
+    def claim_day():
+        nonlocal claim, marker
+        with state.lock("sync.lock"):
+            now = clock().astimezone(UTC)
+            filename = f"{now.date()}.json"
+            if filename in state.list_dir(DELIVERY_DIR):
+                raise DeliveryAlreadyAttempted
+            claim = f"{DELIVERY_DIR}/{filename}"
+            marker = {"attempted_at": isoformat(now), "outcome": "uncertain"}
+            state.write_json(claim, marker)
+            state.prune_history(keep=30, subdir=DELIVERY_DIR, protected=filename)
+
     try:
-        raw = state.read_bytes(PREVIEW_DECISIONS, limit=MAX_RESPONSE_BYTES)
-    except FileNotFoundError:
-        if "board_freshness" in snapshot:
-            return snapshot
-        result = {"available": False, "anchors_available": False, "items": [],
-                  "error": "decisions_unconfigured" if config.decisions["enabled"] else "decisions_disabled"}
-    else:
-        origin = config.decisions["base_url"]
-        if origin not in trusted_origins(os.environ) or not config.decisions["enabled"]:
-            raise ConfigError("Preview decisions require an enabled, trusted Decisions origin")
-        fixture = decode_json(raw)
-        if (not isinstance(fixture, dict) or fixture.keys() != {"fetched_at", "items", "roadmap"}
-                or not isinstance(fixture["items"], list)):
-            raise ValueError("Invalid preview decisions fixture")
-        timestamp(fixture["fetched_at"])
-        items = {}
-        for view in fixture["items"]:
-            item = parse_decision(view, origin)
-            if item is not None:
-                if item["id"] in items:
-                    raise ValueError("Duplicate preview decision")
-                items[item["id"]] = item
-        for identifier, anchors in parse_anchors(fixture["roadmap"], items).items():
-            items[identifier]["anchors"] = sorted(anchors)
-        result = {"available": True, "anchors_available": True, "source": "preview_fixture",
-                  "fetched_at": fixture["fetched_at"], "base_url": origin, "error": None,
-                  "items": list(items.values())}
-    return recompute_snapshot_for_preview(snapshot, config, result)
-
-
-def digest_drift(args, snapshot, state, local):
-    if not args.include_drift:
-        return None, {}
-    if args.preview_html or args.slack_blocks_file:
-        cursor = read_cursor(state, args.team)
-        folder = cursor["folder_id"] if cursor else None
-        fingerprint = cursor["source_fingerprint"] if cursor else None
-    else:
-        folder, fingerprint = local.drive_folder, local.source_fingerprint
-    drift = load_verified_drift(snapshot, state, folder, fingerprint)
-    return drift, active_transcripts(state, args.team, folder, fingerprint) if drift.findings else {}
-
-
-def run_digest(args, config, state, artifacts, command, emit):
-    if args.card == "v2":
-        return run_card(args, config, state, artifacts, emit)
-    snapshot = load_snapshot(state, args.team, config)
-    offline = bool(args.preview_html or args.slack_blocks_file)
-    if offline:
-        snapshot = preview_snapshot(snapshot, config, state)
-    local = (load_local(state) if args.post_slack or args.post_orca_slack or (args.include_drift and not offline) else None)
-    target = None
-    if args.post_orca_slack:
-        if args.bot_safe and args.orca_target is not None and args.orca_target != local.slack_orca_target:
-            command.error("--bot-safe requires the configured Orca Slack target")
-        target = checked_id(args.orca_target or local.slack_orca_target, SLACK_ORCA_SHAPE,
-                            "slack.orca_target", "local configuration")
-    drift, active_files = digest_drift(args, snapshot, state, local)
-    counts = summary(snapshot, drift)
-    if args.summary_only:
-        emit(counts)
-        return 0
-
-    model = DigestModel(snapshot, config, drift, active_files)
-    contents = {}
-    if args.post_slack or args.slack_blocks_file:
-        parent, replies = render_slack_blocks(model)
-        if args.post_slack:
-            result = post_digest(parent, local.require_slack_channel(), slack_token(), replies)
-            emit(result)
-            return int(not result["ok"])
-        contents["slack_blocks_file"] = serialize_card({"parent": parent, "replies": replies})
-    if args.post_orca_slack or args.card_file or args.evidence_file or args.preview_html:
-        card, packed = render_orca_card(model)
-        evidence = packed.chunks[0] if packed.chunks else ""
-        if args.post_orca_slack:
-            result = post_orca_slack(state, target, card, evidence)
-            status = counts["status"] if result["ok"] else "partial" if result["main_posted"] else "failed"
-            emit({"team": config.team, "status": status, "warnings_count": counts["warnings_count"], **result})
-            return int(not result["ok"])
-        contents = {"card_file": serialize_card(card), "evidence_file": evidence}
-        if args.preview_html:
-            contents["preview_html"] = render_preview_html(card, evidence)
-    if args.out_file or not artifacts:
-        format_ = args.format or ("markdown" if args.out_file is not None else "slack")
-        text = render(snapshot, format_, dashboard_url=config.pr_hygiene["dashboard_url"], drift=drift)
-        if not artifacts:
-            output(text)
-            return 0
-        contents["out_file"] = text + "\n"
-        if len(artifacts) == 1:
-            emit_fields = {"out_file": args.out_file, "chars": len(text)}
-        else:
-            emit_fields = artifacts
-    else:
-        emit_fields = artifacts
-
-    for name in artifacts.values():
-        with suppress(FileNotFoundError), state.open_regular(name):
-            pass
-    for key, name in artifacts.items():
-        state.write_text(name, contents[key])
-    emit({"team": config.team, "status": counts["status"], "warnings_count": counts["warnings_count"], **emit_fields})
-    return 0
+        result = post_digest(parent, channel, token, replies, before_send=claim_day)
+        outcome = "delivered" if result["ok"] else "partial"
+        return result
+    finally:
+        if marker is not None and outcome != "uncertain":
+            with state.lock("sync.lock"):
+                with suppress(FileNotFoundError):
+                    if state.read_json(claim) == marker:
+                        state.write_json(claim, marker | {"outcome": outcome})
 
 
 def run_card(args, config, state, artifacts, emit):
-    snapshot = state.read_json("roadmap-state.json")
-    graph = snapshot.get("graph") if isinstance(snapshot, dict) else None
-    if (not isinstance(graph, dict) or graph.get("team") != config.team
-            or snapshot.get("team", config.team) != config.team
-            or type(graph.get("schema_version")) is not int or graph["schema_version"] != 1):
-        output({"ok": False, "error_code": "invalid_data"})
-        return 1
-    stamp = valid_time(graph.get("generated_at"))
-    if stamp is None:
-        output({"ok": False, "error_code": "invalid_data"})
-        return 1
+    snapshot = load_snapshot(state, config.team)
+    graph = snapshot["graph"]
     offline = bool(artifacts)
-    now = stamp[0] if offline else clock()
+    now = valid_time(graph["generated_at"])[0] if offline else clock()
     graph = effective(graph, now)
     local = load_local(state) if args.post_slack or (args.include_drift and not offline) else None
     signal_set, active_files = None, {}
@@ -394,10 +241,7 @@ def run_card(args, config, state, artifacts, emit):
             fingerprint = cursor["source_fingerprint"] if cursor else None
         else:
             folder, fingerprint = local.drive_folder, local.source_fingerprint
-        # Legacy citations can use the original snapshot fields when present.
-        source = {"epics": [], "unmapped_prs": [], **snapshot,
-                  "team": graph["team"], "generated_at": graph["generated_at"]}
-        signal_set = load_signals(source, state, folder, fingerprint, graph)
+        signal_set = load_signals(snapshot, state, folder, fingerprint, graph)
         if signal_set.signals:
             active_files = active_transcripts(state, args.team, folder, fingerprint)
     card = Card(graph, config, now, signal_set, active_files)
@@ -408,7 +252,11 @@ def run_card(args, config, state, artifacts, emit):
 
     parent, replies, urls = card.build()
     if args.post_slack:
-        result = post_digest(parent, local.require_slack_channel(), slack_token(), replies)
+        try:
+            result = deliver_card(state, parent, local.require_slack_channel(), slack_token(), replies)
+        except DeliveryAlreadyAttempted:
+            output({"ok": False, "error_code": "delivery_already_attempted"})
+            return 1
         if result.pop("ok"):
             emit(counts | result)
             return 0
@@ -420,7 +268,7 @@ def run_card(args, config, state, artifacts, emit):
 
     contents = {}
     if args.slack_blocks_file:
-        contents["slack_blocks_file"] = serialize_card({"parent": parent, "replies": replies})
+        contents["slack_blocks_file"] = json.dumps({"parent": parent, "replies": replies}, ensure_ascii=False)
     if args.preview_html:
         contents["preview_html"] = render_card_html(parent, replies, urls)
     for name in artifacts.values():
@@ -435,7 +283,7 @@ def run_card(args, config, state, artifacts, emit):
 def main(argv=None):
     raw = sys.argv[1:] if argv is None else list(argv)
     bot_safe_requested = "--bot-safe" in raw
-    if bot_safe_requested and next((arg for arg in raw if arg != "--bot-safe"), None) in COMMANDS:
+    if bot_safe_requested and next((arg for arg in raw if arg != "--bot-safe"), None) == "show":
         output({"ok": False, "error_code": "bot_safe_command_refused"})
         return 2
     command = parser(bot_safe=bot_safe_requested)
@@ -456,11 +304,6 @@ def main(argv=None):
             print(f"dash-roadmap: {exc}", file=sys.stderr)
         return code
 
-    if args.command == "digest" and args.card == "v2" and (
-            args.post_orca_slack or any(getattr(args, name) is not None for name in
-                                       ("card_file", "evidence_file", "out_file", "format", "orca_target"))):
-        output({"ok": False, "error_code": "invalid_arguments"})
-        return 2
     if bot_safe and not bot_safe_supported(args):
         output({"ok": False, "error_code": "bot_safe_unsupported"})
         return 2
@@ -477,40 +320,27 @@ def main(argv=None):
             return int(bool(problems))
 
         artifacts = digest_artifacts(args, command) if args.command == "digest" else {}
-        state = StateGuard(args.state_dir or os.environ.get("DASH_ROADMAP_STATE_DIR", DEFAULT_STATE_DIR), args.team)
+        root_dir = (developer_state_dir(args.state_dir, DEFAULT_STATE_DIR) if args.command == "show"
+                    else args.state_dir or os.environ.get("DASH_ROADMAP_STATE_DIR", DEFAULT_STATE_DIR))
+        state = StateGuard(root_dir, args.team)
         state.validate()
         # The developer skill invokes this CLI with uv --project from another repository.
         source_root = Path(__file__).resolve().parents[2]
-        root = source_root if args.command in COMMANDS and (source_root / "teams").is_dir() else config_root()
+        root = source_root if args.command == "show" and (source_root / "teams").is_dir() else config_root()
         config = load_team(args.team, root)
-        if args.command == "bootstrap":
-            if args.archive_plan and not args.apply:
-                command.error("--archive-plan requires --apply")
-            result = bootstrap(config, state, GitHubClient(allow_writes=args.apply), apply=args.apply,
-                               reviewed_path=args.archive_plan, write_plan=args.write_archive_plan,
-                               update_due_dates=args.update_due_dates)
-            output(result)
-        elif args.command == "sync":
-            if args.apply and not args.sync_project:
-                command.error("sync --apply requires --sync-project")
-            result = sync(config, state, GitHubClient(allow_writes=args.apply),
-                          sync_project=args.sync_project, apply=args.apply)
-            counts = sync_summary(result)
-            if bot_safe:
-                emit(counts | {key: result.get(key, 0) for key in ACTION_COUNTS})
-            else:
-                emit({key: value for key, value in result.items() if key not in GRAPH_COUNTS and key not in ACTION_COUNTS})
-            return EXIT_PARTIAL if counts["status"] == "partial" else 0
+        if args.command == "sync":
+            result = sync(config, state, GitHubClient())
+            emit(sync_summary(result) if bot_safe else result)
+            return EXIT_PARTIAL if result["status"] == "partial" else 0
         elif args.command == "show":
             validate_show_filters(config, args)
             client = GitHubClient()
-            status = sync_summary(sync(config, state, client))["status"] if args.refresh else None
-            output(show(config, state, client, args))
-            return EXIT_PARTIAL if status == "partial" else 0
-        elif args.command == "link-pr":
-            output(link_pr(config, state, GitHubClient(allow_writes=args.apply), args))
-        elif args.command == "move":
-            output(move(config, GitHubClient(allow_writes=args.apply), args))
+            result = sync(config, state, client) if args.refresh else None
+            view = show(config, state, client, args, now=clock())
+            output(view if args.format == "json" else render_show(view))
+            if args.refresh and (result["status"] == "partial" or not view["coverage"]["roadmap"]
+                                 or not view["coverage"]["decisions"]):
+                return EXIT_PARTIAL
         elif args.command == "fetch-transcripts":
             local = load_local(state)
             calendar = GoogleCalendarClient() if local.calendar is not None else None
@@ -522,11 +352,11 @@ def main(argv=None):
                     "listed": report["listed"], "already_processed": report["already_processed"],
                     **{key: len(report[key]) for key in ("fetched", "would_fetch", "skipped")},
                     "skipped_stubs": sum(row["reason"] == STUB_REASON for row in report["skipped"]),
-                    **{key: report[key] for key in ("calendar_events", "calendar_docs", "search_files")
-                       if key in report},
+                    **{key: report.get(key, 0) for key in ("calendar_events", "calendar_docs", "search_files")
+                       if bot_safe or key in report},
                     "last_modified_time": report["last_modified_time"]})
         elif args.command == "drift":
-            snapshot = load_snapshot(state, args.team, config)
+            snapshot = load_snapshot(state, args.team)
             local = load_local(state)
             llm = None if args.input_report else DataOnlyLLM.from_env()
             result = run_drift(snapshot, state, folder=local.drive_folder, fingerprint=local.source_fingerprint,
@@ -538,7 +368,7 @@ def main(argv=None):
                     "findings": result["findings"], "rejected_findings": rejected,
                     **({"annotations_dropped": result["annotations_dropped"]} if bot_safe else {})})
         else:
-            return run_digest(args, config, state, artifacts, command, emit)
+            return run_card(args, config, state, artifacts, emit)
         return 0
     except (UnsafeStatePathError, ConfigError) as exc:
         return fail(exc, 2)

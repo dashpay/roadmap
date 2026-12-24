@@ -23,11 +23,4 @@ def state(tmp_path):
 def offline_decisions(monkeypatch):
     from dash_roadmap import register, sync
 
-    def fake(settings, **kwargs):
-        enabled = settings.get("enabled", False)
-        return {"available": enabled, "anchors_available": enabled,
-                "error": None if enabled else "decisions_disabled", "items": []}
-
-    monkeypatch.setattr(sync, "read_decisions", fake)
-
     monkeypatch.setattr(sync, "read_register", lambda *args, **kwargs: register.unread_register("register_disabled"))

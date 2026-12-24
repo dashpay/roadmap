@@ -5,11 +5,9 @@ from unittest.mock import Mock
 import pytest
 
 from dash_roadmap.github_client import (
-    API,
     GitHubClient,
     IncompleteReadError,
     connection,
-    next_link,
 )
 
 
@@ -19,38 +17,6 @@ def page(*ids, more=False, cursor=None, total=None):
     if total is not None:
         result["totalCount"] = total
     return result
-
-
-def test_rest_follows_github_links_until_exhausted():
-    client = GitHubClient()
-    next_page = f"{API}/repositories/1/milestones?page=2"
-    client.request = Mock(side_effect=[
-        ([{"number": 1}], [f'<{next_page}>; rel="next", <{next_page}>; rel="last"']),
-        ([{"number": 2}], [f'<{API}/repositories/1/milestones>; rel="prev"']),
-    ])
-    assert client.milestones("dashpay/platform") == [{"number": 1}, {"number": 2}]
-    assert client.request.call_args.args == ("GET", next_page)
-
-
-@pytest.mark.parametrize("headers", [['broken'], ['<https://example.invalid>; rel="next", '
-                                              '<https://example.invalid>; rel="next"']])
-def test_invalid_rest_link(headers):
-    with pytest.raises(IncompleteReadError):
-        next_link(headers)
-
-
-def test_rest_fails_closed_on_truncation_repeated_or_untrusted_next():
-    client = GitHubClient()
-    original_request = client.request
-    client.request = Mock(return_value=([], [f'<{API}/items>; rel="next"']))
-    with pytest.raises(IncompleteReadError, match="Repeated"):
-        client.rest_list("items")
-    client.request = Mock(side_effect=[([], [f'<{API}/items?page=2>; rel="next"']), (None, [])])
-    with pytest.raises(IncompleteReadError, match="Incomplete"):
-        client.rest_list("items")
-    client.request = original_request
-    with pytest.raises(IncompleteReadError, match="Unsafe"):
-        client.request("GET", "https://example.invalid/items")
 
 
 def test_graphql_top_level_and_nested_connections_paginate():
@@ -91,31 +57,22 @@ def test_graphql_incomplete_connection_aborts(pages):
 
 def test_graphql_partial_errors_abort_even_with_data():
     client = GitHubClient()
-    client.request = Mock(return_value=({"data": {"complete": "looking"}, "errors": [{"message": "partial"}]}, []))
+    client._read = Mock(return_value={"data": {"complete": "looking"}, "errors": [{"message": "partial"}]})
     with pytest.raises(IncompleteReadError, match="partial"):
         client.graphql("query { complete }")
 
 
-def test_read_only_transport_blocks_mutation_methods():
-    client = GitHubClient()
-    client.request = Mock()
-    with pytest.raises(IncompleteReadError, match="disabled"):
-        client.graphql("mutation { archiveProjectV2Item }")
-    with pytest.raises(IncompleteReadError, match="disabled"):
-        client.rest_write("POST", "repos/o/r/issues", {})
-    client.request.assert_not_called()
+def test_transport_passes_only_read_shapes_to_gh(monkeypatch):
+    import json
 
-
-@pytest.mark.parametrize(("status", "allowed"), [(204, True), (404, False), (200, None), (403, None)])
-def test_can_assign_checks_rest_status(monkeypatch, status, allowed):
-    command = Mock(return_value=CompletedProcess([], int(status >= 400),
-                                                 f"HTTP/2.0 {status}\r\n\r\n".encode(), b""))
-    monkeypatch.setattr("dash_roadmap.github_client.subprocess.run", command)
+    runner = Mock(return_value=CompletedProcess(
+        [], 0, b'HTTP/2.0 200 OK\r\n\r\n{"login":"dev","data":{"viewer":{}}}', b""))
+    monkeypatch.setattr("dash_roadmap.github_client.subprocess.run", runner)
     client = GitHubClient()
-    if allowed is None:
-        with pytest.raises(IncompleteReadError, match=str(status)):
-            client.can_assign("dashpay/platform", "Alice")
-    else:
-        assert client.can_assign("dashpay/platform", "Alice") is allowed
-    assert command.call_args.args[0] == ["gh", "api", "--hostname", "github.com", "--method", "GET", "--include",
-                                         "--", "repos/dashpay/platform/assignees/Alice"]
+    assert client.get("/user")["login"] == "dev"
+    rest, gql = ["gh", "api", "--hostname", "github.com"], "query { viewer { login } }"
+    assert runner.call_args.args == (rest + ["--method", "GET", "--include", "--", "user"],)
+    assert runner.call_args.kwargs["input"] is None
+    assert client.graphql(gql, first=1) == {"viewer": {}}
+    assert runner.call_args.args == (rest + ["--method", "POST", "--input", "-", "--include", "--", "graphql"],)
+    assert json.loads(runner.call_args.kwargs["input"]) == {"query": gql, "variables": {"first": 1}}

@@ -1,325 +1,126 @@
-# Dash Roadmap & Delivery Manager — Architecture & Data-Contract Spec
+# Dash Roadmap Manager architecture and data contracts
 
-> **Status:** Block 0 Spec v2 (addresses GPT-6.3 Astra round-1 P0/P1 findings + `dashboard` track Layer C contract)
-> **Repository:** `dashpay/roadmap` (PUBLIC — code, release configs, skills, docs only)
-> **MVP Scope:** `platform` team only (Layers A → B → C). Multi-team expansion (`core`, `mobile`) is **Phase 4**, supported structurally from Day 1 via the `team` dimension.
+## 1. Sources and boundaries
 
----
+The Decisions Register supplies epics, decisions, questions, and expectations.
+GitHub supplies open PRs and their closing issue references. PR Hygiene supplies
+stage, lateness, review requests, and objectors. The CLI reads all three.
+Local commands publish snapshots and verified findings, and the digest can
+deliver them to a configured Slack channel.
 
-## 1. Core Principles & Boundaries
+### 1.3 Roadmap source
 
-1. **Multi-Team Schema from Day 1 (`team` dimension):**
-   - Every config file, CLI invocation (`--team <id>`), state directory, and JSON schema is keyed by `team` (`teams/platform/...` now; `teams/core/...` and `teams/mobile/...` in Phase 4 with zero schema rewrite).
-   - Team IDs MUST match `^[a-z0-9][a-z0-9-]{0,31}$`. Any path separator, `..`, uppercase, or non-matching ID is rejected before any path join.
-   - MVP implements **only** `teams/platform`. Do not add Core or Mobile data/scripts in Layers A–C.
-2. **Strict Public-Repo Hygiene (Zero Runtime State, Transcripts, or Private IDs in Git):**
-   - `dashpay/roadmap` is **PUBLIC**. It stores ONLY source code, public release configs, bot skills/prompts, tests, and documentation.
-   - **Never committed to git:** `roadmap-state.json`, `history/`, `summaries/`, `backups/`, `drive-cursor.json`, `transcripts/`, `drift-report.json`, `local.yml`, private Slack channel IDs (Stage 1/2 channels), Google Drive folder IDs, Google Calendar IDs, Google Docs links, email addresses, `.sqlite*`, `.bak`, or credentials.
-   - All runtime state and private bindings live outside any git repository under `$DASH_ROADMAP_STATE_DIR/teams/<team>/` (default: `~/.dash-roadmap/teams/<team>/`, inside `DashPM`'s managed folder).
-   - **Hard filesystem guard (`state_guard.py`):**
-     - Validates `team` (`^[a-z0-9][a-z0-9-]{0,31}$`) and every relative filename/file-ID component (`^[A-Za-z0-9._-]+$`, rejecting `.` and `..`) before path resolution.
-     - Confines every read/write strictly within `<state_root>/teams/<team>/` (`target.is_relative_to(team_root)`).
-     - **Refuses symlinks & nested git checkouts at EVERY level:** checks EVERY ancestor and target parent directory (including subdirectories such as `transcripts/`, `backups/`, `history/`, `summaries/`) for `.git` (file or directory) so a nested checkout inside state directories cannot be written to. Walks directory components with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` handles (`dir_fd`) and keeps directory FDs open through temp-file creation and atomic rename (`os.replace(..., src_dir_fd=..., dst_dir_fd=...)`).
-     - **Atomic no-follow writes:** temporary files are created inside the verified parent `dir_fd` with `0o600` permissions and `O_CREAT | O_EXCL | O_NOFOLLOW`, `fsync`ed (file + parent dir), and atomically replaced via `dir_fd` (never using `/tmp` or following symlinks).
-   - **Pre-commit, Pre-push & CI repo-hygiene guard (`dash-roadmap check-repo`):**
-     - **Explicit local hook install (`git config core.hooksPath .githooks`):** installs both `.githooks/pre-commit` (`--staged`) and `.githooks/pre-push` (`--pre-push`, inspecting all outgoing commit trees/blobs not yet on remote, since `pre-commit` sees only staged content) so leaks are caught BEFORE leaving local disk.
-     - Scans paths and file content for:
-       1. Any tracked/staged/outgoing symlink (git mode `120000` rejected).
-       2. Forbidden paths/globs (`state/`, `transcripts/`, `summaries/`, `history/`, `backups/`, `local.yml`, `*.local.yml`, `roadmap-state.json`, `drive-cursor.json`, `drift-report.json`, `*.vtt`, `*.srt`, `*.bak`, `*.sqlite*`, `.env*`).
-       3. Private binding patterns in content: non-placeholder `drive_folder_id`/`folder_id`, Slack private/public channel or user IDs matching `\b[CGU](?=[A-Z0-9]*[0-9])[A-Z0-9]{8,}\b` (covers `G`-prefixed private channels while excluding pure-alpha GitHub enums like `COLLABORATOR`), email addresses outside `LICENSE`/standard attribution, and tokens. **No blanket `tests/` exemption:** only explicitly allowlisted synthetic fixture paths (enumerated in `repo_guard.py`) may contain synthetic Slack ID shapes.
-     - **CI workflow** runs `dash-roadmap check-repo --tracked` as a second-line safety net alongside `pytest` and `ruff`.
-3. **Clean Separation of Repos:**
-   - `dashpay/roadmap` (PUBLIC): CLI tools, configs, bot skills, tests, docs.
-   - `dashpay/platform` + Org Project #3 (`Platform team`, `/orgs/dashpay/projects/3`) (PUBLIC): canonical Milestones, Roadmap Epic issues, PRs, and board. Zero managerial scripts added to `dashpay/platform`.
-   - `dashpay/stale_prs_are_bad` (PUBLIC): stays strictly read-only PR Hygiene; consumed via `https://pr-hygiene.services.dash.org/api/v1/*`. Layer C adds a minimal read-only `priority` label field (coordinated with sibling track `dashboard`).
-   - `dashpay/platform-issues`: left untouched.
+GitHub Project #3 is retired as a roadmap source. PR Status is where people
+maintain the roadmap. A GitHub PR joins an epic through register membership or
+by closing an issue in the epic. The release overlay maps gate dates and epic IDs.
 
----
+## 2. Runtime state
 
-## 2. Repository & Runtime Directory Layout
+Each team has a directory under `$DASH_ROADMAP_STATE_DIR/teams/<team>/`.
+Use `--state-dir` to override the root. The default is `~/.dash-roadmap`.
+The state directory must be outside a Git checkout. The state guard uses
+no-follow file operations and atomic replacement. Every file below is runtime
+data and stays outside Git.
 
-### Repository (`dashpay/roadmap` — public, git-tracked)
+| File or directory | Contents |
+| --- | --- |
+| `local.yml` | Private Slack and transcript source bindings. |
+| `roadmap-state.json` | Current snapshot, schema version 2. |
+| `graph-history/` | Schema version 1 UTC daily files with independent graph baselines, action-day counts, and last successful roadmap read. Retain 30. |
+| `delivery/` | Daily UTC attempt markers with a timestamp and outcome. Retain 30. |
+| `history/` | Retired runtime archive. The CLI leaves existing files alone. |
+| `sync.lock` | Serializes snapshot publication and the daily delivery claim. |
+| `drive-cursor.json`, `transcripts/` | Source cursor and verified local transcript bytes. |
+| `drift-report.json` | Source-bound, snapshot-bound drift verification results. |
 
-```text
-dashpay/roadmap/
-  .githooks/
-    pre-commit                    # Runs `dash-roadmap check-repo --staged` before commits leave local disk
-  docs/
-    SPEC.md                       # This specification
-    DASHPM_SETUP.md               # DashPM bot setup, staged rollout, isolation boundary
-  teams/
-    platform/
-      config.yml                  # Public team config (GitHub org/project, per-repo branches/milestones, status map)
-      releases.yml                # Active release, Milestones, Release Gates, canonical Epics (5.2–8.0), PR overrides
-  src/dash_roadmap/
-    __init__.py
-    config.py                     # Multi-team YAML loader + strict schema validation
-    state_guard.py                # Team-root confinement, no-follow atomic I/O, anti-git-tree guard
-    repo_guard.py                 # Staged & tracked repo hygiene check (symlinks, state files, private bindings)
-    github_client.py              # Paginated GitHub GraphQL/REST client (aborts on incomplete reads)
-    pr_hygiene.py                 # Read-only HTTP client for pr-hygiene.services.dash.org/api/v1/*
-    bootstrap.py                  # Idempotent Project V2 cleanup + fields/milestones/epics (dry-run default)
-    sync.py                       # Deterministic roadmap-state.json builder + safe Project summary sync
-    digest.py                     # Deterministic Slack/Markdown formatter (escaped, budget-reserved <3900 chars)
-    local_config.py               # Layer B: private local.yml + env overrides (placeholder-rejecting)
-    drive_transcripts.py          # Layer B: incremental Google Drive transcript fetch (`fetch-transcripts`)
-    drift.py                      # Layer B: data-only LLM extractor + deterministic citation verifier (`drift`)
-    cli.py                        # Unified CLI: `dash-roadmap {bootstrap,sync,digest,fetch-transcripts,drift,check-repo}`
-  skills/
-    dashpm/                       # DashPM Orca bot SOUL.md + roadmap-ops skill (Layer B)
-  tests/                          # Unit, fixture, state-guard, pagination, dry-run, escaping tests
-  .github/workflows/ci.yml        # uv pytest + ruff + check-repo --tracked
-  pyproject.toml                  # Python >=3.12, managed with uv
-```
+`show` uses a separate developer root. It defaults to `~/.dash-roadmap-dev`,
+accepts `DASH_ROADMAP_DEV_STATE_DIR` or `--state-dir`, and refuses the default
+bot root.
 
-### Runtime State (`$DASH_ROADMAP_STATE_DIR/teams/<team>/` — local disk, NEVER in git)
+## 3. Team configuration
 
-```text
-~/.dash-roadmap/
-  teams/
-    platform/
-      local.yml                   # Private bindings: slack_channel_id, drive_folder_id, roster overrides
-      roadmap-state.json          # Latest deterministic sync snapshot (schema_version: 1)
-      history/YYYY-MM-DD.json     # Optional daily snapshots for velocity deltas
-      summaries/                  # Layer B: local extracted transcript summaries
-      backups/                    # Local pre-mutation backups (e.g. Project V2 snapshot before apply)
-      drive-cursor.json           # Layer B: incremental Google Drive file watermarks
-      transcripts/                # Layer B: fetched transcript text (local only)
-      drift-report.json           # Layer B: verified evidence-grounded drift analysis
-```
+### 3.1 `teams/<team>/config.yml`
 
----
+Schema version 1. The file identifies the `team` and `display_name`. The
+`github` mapping contains `org`, `primary_repo`, and a `repos` list.
+Each repo declares `name`, `tracked_branches`, and `milestone_prefixes`.
 
-## 3. Configuration Schemas (Multi-Team)
+The `pr_hygiene` mapping declares the service `base_url` and `dashboard_url`.
+It accepts `max_snapshot_age_hours` (default 3), `max_missing_prs_abs`
+(default 10), and `max_missing_prs_pct` (default 10). The `decisions` mapping
+accepts `enabled` and `base_url`. The CLI uses a trusted HTTPS origin for the
+register and the `DASH_ROADMAP_DECISIONS_TOKEN` environment variable.
 
-### 3.1 `teams/<team>/config.yml` (Public, git-tracked)
+### 3.2 `teams/<team>/releases.yml`
 
-```yaml
-schema_version: 1
-team: platform
-display_name: Dash Platform
-github:
-  org: dashpay
-  project_number: 3
-  primary_repo: dashpay/platform
-  epic_label: roadmap-epic
-  trusted_author_associations:
-    - OWNER
-    - MEMBER
-    - COLLABORATOR
-  repos:
-    - name: dashpay/platform
-      tracked_branches: ["v5.2-dev", "v5.3-dev", "v6.0-dev"]
-      milestone_prefixes: ["v5.", "v6.", "v7.", "v8."]
-    - name: dashpay/rust-dashcore
-      tracked_branches: []
-      milestone_prefixes: []
-    - name: dashpay/tenderdash
-      tracked_branches: []
-      milestone_prefixes: []
-    - name: dashpay/grovedb
-      tracked_branches: []
-      milestone_prefixes: []
-    - name: dashpay/dash-evo-tool
-      tracked_branches: []
-      milestone_prefixes: []
-pr_hygiene:
-  base_url: https://pr-hygiene.services.dash.org
-  dashboard_url: https://pr-hygiene.services.dash.org/
-  max_snapshot_age_hours: 3
-project_fields:
-  release_gate: Release Gate
-  health: Health
-  pr_hygiene_summary: PR Hygiene Summary
-  status: Status
-  issue_type: Issue type
-  issue_type_epic_option: Epic
-  # Optional org-level GitHub Issue Type name (applied via issueTypeId if present on org)
-  github_issue_type_name: null
-status_mapping:
-  done: ["Done"]
-  in_review: ["In review / testing"]
-  in_progress: ["In Progress"]
-  todo: ["Todo"]
-  ignored: ["Will Not Implement"]
-```
+Schema version 1. `active_release` chooses a release by its `id` and
+`active_gates` lists the relevant gate names from that release. Each release
+declares its GitHub milestone, branches, theme, target date, gates, and
+optional protocol. The active release has a `lead` GitHub login. Each gate
+declares a name, date, blocking flag, display label, and its register epic IDs
+(`R-n`). Unknown dates are null. The Platform 5.2 release target is
+`2027-01-15`.
 
-### 3.2 `teams/<team>/releases.yml` (Public, git-tracked)
+### 3.3 Private `local.yml`
 
-```yaml
-schema_version: 1
-team: platform
-active_release: "5.2"
-active_gates:
-  - "5.2 Testing (Dec 15)"
-  - "5.2 Release"
-releases:
-  - id: "5.2"
-    milestone: v5.2.0
-    protocol: 16                     # Optional (null/omitted for non-protocol teams like Mobile)
-    theme: PQAI and real-time
-    target_date: "2026-12-15"
-    gates:
-      - name: "5.2 Testing (Dec 15)"
-        target_date: "2026-12-15"
-        blocking: true
-      - name: "5.2 Release"
-        target_date: null
-        blocking: true
-      - name: "Core 25.0 (Jan)"
-        target_date: "2027-01-31"
-        blocking: false
-      - name: "Core 25.1 (Feb)"
-        target_date: "2027-02-28"
-        blocking: false
-  - id: "5.3"
-    milestone: v5.3.0
-    protocol: 17
-    theme: Markets and randomness
-    target_date: null
-    gates:
-      - name: "5.3 (PV17)"
-        target_date: null
-        blocking: true
-  - id: "6.0"
-    milestone: v6.0.0
-    theme: Smart contracts (DashVM)
-    target_date: "2027-06-30"
-    gates:
-      - name: "6.0 (DashVM)"
-        target_date: "2027-06-30"
-        blocking: true
-  - id: "7.0"
-    milestone: v7.0.0
-    theme: Proof of Service
-    target_date: null
-    gates:
-      - name: "7.0 Proof of Service"
-        target_date: null
-        blocking: false
-  - id: "8.0"
-    milestone: v8.0.0
-    theme: State Sync
-    target_date: null
-    gates:
-      - name: "8.0 State Sync"
-        target_date: null
-        blocking: false
+Schema version 1 contains the team and private bindings for `slack`, `drive`,
+`calendar`, and `drive_search`. Store credentials in the environment.
+[Private configuration template](DASHPM_SETUP.md#2-private-bindings-localyml)
 
-epics:
-  - key: "5.2/pq-identity-keys"
-    title: "PQAI: Post-quantum identity keys (8 new key types)"
-    release: "5.2"
-    gate: "5.2 Testing (Dec 15)"
-    initial_status: "Done"
-    initial_health: "On Track"
-    owners: ["QuantumExplorer"]
-    summary: "ML-DSA-65/hashed/44, SLH-DSA-SHA2-128s, ML-KEM-768/1024, P-384, composite."
-  # ... all 13 Platform 5.2 workstreams + 5.3 (randomness, token market) + 6.0 + 7.0 + 8.0
+## 4. Snapshot, graph, actions, and card
 
-# Explicit PR-to-epic overrides keyed strictly by normalized `owner/repo#number`
-pr_overrides:
-  "dashpay/platform#6807": "5.2/pq-dashpay"
-  "dashpay/platform#6809": "5.2/pq-dashpay"
-  "dashpay/platform#5749": "5.3/native-randomness"
-  "dashpay/platform#5529": "5.3/token-market"
-  "dashpay/platform#4648": "8.0/state-sync"
-  "dashpay/platform#5292": "8.0/state-sync"
-```
+### 4.1 Sync and complete reads
 
-### 3.3 `$DASH_ROADMAP_STATE_DIR/teams/<team>/local.yml` (Private, outside git)
+`sync` reads GitHub using REST GET or GraphQL queries sent to the GitHub
+GraphQL endpoint. It refuses GraphQL mutations and subscriptions before invoking
+the transport. Every open-PR page and nested closing-issue page must be read
+completely. An incomplete collection drops that repository's entire PR read.
+Register lists have independent completeness checks.
 
-```yaml
-schema_version: 1
-team: platform
-slack:
-  stage: 1                           # 1=Ivan private, 2=Ivan+Balazs+Sam, 3=#platform-internal
-  channel_id: "C..."                 # Private Stage 1 channel ID (never in git)
-  mention_leads: ["U..."]            # Optional Slack user IDs for escalations
-drive:                               # Optional when calendar is set
-  folder_id: "..."                   # Google Drive transcript folder ID (never in git)
-  account_hint: "..."                # Optional Workspace email hint
-calendar:                            # Optional when drive.folder_id is set
-  calendar_id: "primary"             # Or a group calendar ID (never in git)
-  title_patterns: ["..."]            # Case-insensitive substrings of event titles
-  recurring_event_ids: []            # Exact recurringEventId allowlist; one filter list must be non-empty
-  lookback_days: 30                  # 1..365
-  docs_api: false                    # Read every Google Docs tab through the Docs API
-```
+The version 2 snapshot records `team`, `active_release`, `generated_at`,
+`pr_hygiene`, `github_read_errors`, `totals`, and `graph`. The totals are
+`open_prs`, `unknown_prs` (no hygiene row), `release_prs`, and
+`release_prs_linked`. Open PRs in completely read configured repositories
+form the denominator for the missing-hygiene check. A run exceeds the limit
+when missing rows exceed the absolute limit or, with a nonzero denominator,
+exceed the percentage limit. The snapshot always records the boolean
+`missing_prs_exceeded`.
 
----
+Sync publishes under `sync.lock` and refuses to overwrite an equal or newer
+snapshot. It returns `3` after publishing if GitHub or hygiene is incomplete,
+the enabled register's roadmap or decisions endpoint is unread, or graph
+construction fails. Successful complete runs return `0`. Unsafe paths and
+invalid config return `2`. Other fatal errors return `1`.
 
-## 4. Layer A — GitHub Project #3 Bootstrap & Deterministic Sync
+### 4.2 Graph and ranked actions
 
-### 4.1 Pagination & Complete-Read Invariant (Applies to BOTH `bootstrap` and `sync`)
-- Every REST endpoint MUST follow `Link: rel="next"` pagination until exhausted.
-- Every GraphQL connection — including nested connections (`items`, `fields`, `pullRequests`, `issues`, `closingIssuesReferences`, `subIssues`, `labels`, `assignees`) — MUST check `pageInfo { hasNextPage endCursor }` and paginate to completion.
-- If ANY required collection cannot be completely read (truncation, HTTP error, GraphQL partial error), the command **aborts loudly** (for `bootstrap`, zero mutations executed; for `sync`, affected repo/feed is marked `unknown` and all dependent writes/recommendations are suppressed).
+The schema version 1 graph links epics, PRs, issues, decisions, questions,
+and expectations by their canonical IDs. It records coverage for all six
+sources and the state of each gate. GitHub is authoritative for current open
+PRs in fully read repositories. Absence from the open list does not establish
+a merge. A stale graph projects unread gates and empty nodes for delivery.
+An expired hygiene feed masks PR stages and actions that depend on them.
 
-### 4.2 `dash-roadmap bootstrap --team platform [--apply] [--archive-plan <file>]`
-- **Dry-run is the default.** Without `--apply`, executes zero GitHub mutations and prints a complete action plan (exact Project V2 item IDs + titles, field mutations, milestone actions, epic issues to create/attach). Also optionally writes an explicit JSON archive plan (`archive_item_ids[]` with `title` and `status` snapshot) into `$DASH_ROADMAP_STATE_DIR/teams/<team>/backups/` for review.
-- **Safety & Idempotency guarantees:**
-  1. **Reviewed Legacy Draft Archive (reversible, never delete):**
-     - `--apply` NEVER blind-archives drafts by heuristic! Archiving only runs when `--archive-plan <reviewed_plan.json>` (confined inside `team_root`) is explicitly provided.
-     - Immediately before calling `archiveProjectV2Item` for each listed `project_item_id`, re-fetches live Project V2 item state and verifies: (a) item exists and `isArchived == false`, (b) `content.__typename == "DraftIssue"`, and (c) `Status` is still empty/unset. Skips and warns if any item changed since review.
-     - NEVER calls `deleteProjectV2Item`.
-  2. **Project Field Type Validation & Safe Single-Select Updates:**
-     - Checks existing Project V2 fields by case-insensitive name and validates exact GraphQL `__typename`:
-       - `Release Gate`, `Health`, `Status` MUST be `ProjectV2SingleSelectField`; `PR Hygiene Summary` MUST be `ProjectV2Field` (`dataType == TEXT`).
-       - `Issue type`: when `github_issue_type_name` is configured (native org Issue Types), accepts native `ProjectV2Field` (`dataType == ISSUE_TYPE`) and sets `issueTypeId` on the issue; only validates custom `ProjectV2SingleSelectField` when using the custom field branch (`github_issue_type_name: null`). Aborts loudly on type mismatch.
-     - **Critical `updateProjectV2Field` option-ID safety:** Because GitHub's `updateProjectV2Field` REPLACES the entire `singleSelectOptions` array (omitting an existing option or recreating an option with a new ID clears existing item assignments even if the option name survives!), the updater MUST:
-       1. Re-fetch the live field immediately before mutating, recording all existing `(id, name, color, description)`.
-       2. Check live GraphQL schema support for `id` on `ProjectV2SingleSelectFieldOptionInput`: submit each existing option's `id` alongside its full metadata (`name`, `color`, `description`), appending only truly missing options. (If GitHub's schema refuses `id` on `updateProjectV2Field`, abort rather than silently regenerating option IDs and wiping item values — require adding missing options safely or creating only brand-new fields!)
-       3. **Verify readback by option ID:** re-fetch the field immediately after mutation and confirm EVERY pre-existing option `id` (not just `name`) is still present; abort loudly if any existing ID changed or disappeared.
-  3. **Milestones:**
-     - Paginates `GET /repos/{primary_repo}/milestones?state=all&per_page=100` completely. Matches by exact title. Creates missing milestones (`v7.0.0`, `v8.0.0`); never modifies closed milestones or overwrites an existing `due_on` unless `--update-due-dates` is explicitly passed.
-  4. **Canonical Epics (Cross-Run Serialized, Duplicate-Safe, Trust-Checked):**
-     - Acquires an exclusive advisory lockfile (`$DASH_ROADMAP_STATE_DIR/teams/<team>/bootstrap.lock`, `fcntl.flock`) spanning the **entire lookup-through-create critical section** per project so concurrent runs cannot race and create duplicate epics.
-     - Paginates ALL `primary_repo` issues (open + closed) and scans bodies for `<!-- dash-roadmap-epic: <team>/<epic_key> -->`.
-     - **Untrusted marker rejection:** Ignores/warns on markers in issues whose `authorAssociation` is not in `config.github.trusted_author_associations` (`OWNER`, `MEMBER`, `COLLABORATOR`), preventing external users from hijacking an epic key.
-     - **Duplicate marker rejection:** If `> 1` trusted issue carries the same marker, aborts loudly naming both issue numbers.
-     - **Serialized creation:** Creates missing issues sequentially (one at a time) with label `epic_label` (created if missing), milestone, assignees, and body containing the marker + summary. Sets `issueTypeId` via GraphQL when `config.project_fields.github_issue_type_name` is configured and resolved on the org; otherwise sets custom Project V2 `Issue type` single-select option (`Epic`).
-     - **Respect deliberate human clears:** Sets initial `Status`, `Health`, `Release Gate`, and Project `Issue type` **ONLY on items newly attached by this bootstrap run** (or newly created issues), NEVER re-populating empty fields on items that were already on the Project board (a human may have deliberately cleared a field).
+Actions use only the sources each kind requires. They are grouped and ranked
+into P0, P1, and P2. A day count advances from the newest prior valid action-day
+entry when the needed sources are complete. Changes are measured against a
+comparable graph baseline from an earlier UTC day when one exists. A cold
+start has no baseline and qualifying actions start at day 1.
 
-### 4.3 `dash-roadmap sync --team platform [--sync-project] [--apply]`
-- **Read-only on GitHub by default** (writes only `$DASH_ROADMAP_STATE_DIR/teams/<team>/roadmap-state.json` via atomic no-follow `dir_fd` write).
-- **Canonical PR Identity:** Every PR is keyed by normalized `(owner.lower() + "/" + repo.lower(), pr_number)` (e.g. `dashpay/platform#6807`). Bare `#<n>` references in PR bodies resolve **strictly within that PR's own repository**; cross-repo references MUST be explicit `owner/repo#<n>`.
-- **Freshness, Max-Age, Missing & Mixed-Snapshot Semantics:**
-  - Reads PR Hygiene `GET /api/v1/repos`, `/api/v1/prs`, `/api/v1/people` (15s timeout, zero auth).
-  - Enforces `config.pr_hygiene.max_snapshot_age_hours` (default `3` hours) against `generated_at` across **ALL three endpoints** (`/repos`, `/prs`, `/people`) AND per-repo `data_as_of`, **even when `stale == false`**, and verifies all three endpoints agree on the same snapshot `generated_at` (detecting mid-ingest mixed snapshots).
-  - If PR Hygiene is unavailable, exceeds `max_snapshot_age_hours` on any endpoint/repo, marks a repo `stale: true`, lacks an open PR observed on GitHub (`missing_from_pr_hygiene`), or serves mixed-timestamp snapshots across endpoints/repos:
-    - Affected PRs get `hygiene_status: "unknown"` (NEVER `"clean"`).
-    - Affected epics get `hygiene_complete: false`.
-    - Deterministic recommendations depending on unknown hygiene state are **suppressed** (replaced by a staleness/unavailable warning).
-    - `--sync-project --apply` **skips writing** `PR Hygiene Summary` for any epic with `hygiene_complete == false`, preventing degraded data from overwriting valid Project V2 summaries.
-- **Deterministic PR → Epic Linking (ordered precedence):**
-  1. Explicit PR body trailer: `(?im)^Roadmap:\s*([a-z0-9._/-]+)\s*$` matching a configured `epic.key` (supports multiple trailers).
-  2. GitHub issue linkage: PR `closingIssuesReferences` (fully paginated) or explicit `Closes/Fixes/Part of/Refs #<n>` (local repo) / `owner/repo#<n>` matching a verified Roadmap Epic issue or one of its paginated GitHub Sub-issues.
-  3. Explicit `pr_overrides` in `releases.yml` (matched by normalized `owner/repo#number`).
-  4. **No silent heuristic guessing:** Remaining open PRs in a repo targeting one of that repo's `tracked_branches` or matching its `milestone_prefixes` (or an active release milestone) are emitted explicitly in `unmapped_prs[]`.
-- **`roadmap-state.json` Contract (`schema_version: 1`):**
-  - Top-level keys: `schema_version`, `team`, `active_release`, `active_gates[]`, `generated_at`, `project_url`, `pr_hygiene` (`available`, `generated_at`, `endpoint_timestamps`, `stale_repos[]`, `expired_repos[]`, `mixed_snapshots`, `error`), `releases[]`, `gates[]`, `epics[]`, `owners[]`, `unmapped_prs[]`, `recommended_actions[]`.
-  - Status classification uses `config.status_mapping` (`done`, `in_review`, `in_progress`, `todo`, `ignored`) — zero hardcoded status names.
-  - Per-gate metrics (`gates[]`): `name`, `release`, `target_date`, `days_to_gate` (int or null), `blocking`, `epics_total`, `epics_done`, `epics_in_review`, `epics_in_progress`, `epics_todo`, `completion_pct`, `open_prs_by_stage`, `late_prs_count`, `hygiene_complete`.
-  - Per-epic metrics (`epics[]`): `key`, `issue_number`, `issue_url`, `project_item_id`, `title`, `release`, `gate`, `status`, `health`, `derived_health` (`Unknown` when `hygiene_complete == false`), `hygiene_complete`, `owners[]`, `linked_prs[]` (each with `key`, `repo`, `number`, `title`, `url`, `author`, `draft`, `hygiene_status`, `stage`, `engine_state`, `lateness`, `asks[]`, `objectors[]`, `blockers[]`, `next_action`, `since`), `pr_hygiene_summary` (≤160 chars), `blocked_reasons[]`.
-  - Per-owner metrics (`owners[]`): `login`, `owned_epics[]`, `owed_reviews_count`, `active_prs`, `slot_limit`, `slot_capped`, `late_prs_count`, `unmapped_prs_authored[]`, `hygiene_available`.
-  - Deterministic `recommended_actions[]`: ordered list of `{kind, priority, summary, epic_key, pr_keys[], actors[]}` (mergeable blocking PRs ready to land, late blocking PRs naming who holds the ball, slot-capped roadmap owners, open decisions / high unmapped PR counts) so standalone `dash-roadmap digest` needs zero live API calls.
-- **Safe Project V2 Write-Back (`--sync-project --apply`):**
-  - Updates ONLY the bot-owned `PR Hygiene Summary` text field on epics where `hygiene_complete == true` AND the value actually changed. Never overwrites human-edited `Status`, `Assignees`, `Release Gate`, or `Health`.
+### 4.3 Digest and delivery
 
-### 4.4 `dash-roadmap digest --team platform [--format slack|markdown|json]`
-- Pure deterministic renderer over `roadmap-state.json` (+ optional verified `drift-report.json` in Layer B).
-- **Strict Slack & Untrusted-Text Safety:**
-  - Note: Slack `parse: "none"` disables auto-linking/mentions, **NOT** mrkdwn formatting (`*`, `_`, `~`, `` ` ``, `>` blockquotes).
-  - Every untrusted string (PR titles, issue titles, logins, blocker strings, AND Layer B drift quotes/summaries) is sanitized into plain-text-safe form before insertion into Slack mrkdwn: strip ASCII control chars, collapse newlines to spaces, escape `&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`, and neutralize mrkdwn metacharacters (`*`, `_`, `~`, `` ` ``) + leading quote markers. (Where Slack Blocks are used, untrusted text uses `plain_text` objects.)
-  - Links `<url|label>` are constructed strictly from validated canonical GitHub / PR Hygiene URLs.
-  - **Budget reservation AFTER escaping:** The formatter computes the exact escaped byte/char length of:
-    1. Header + freshness/staleness warning banner (top, never dropped),
-    2. Footer with Project #3 Roadmap + PR Hygiene dashboard links (bottom, never dropped),
-    and fits the middle sections cleanly inside the remaining budget so total escaped length is strictly `< 3900` chars without ever clipping warnings or links.
-  - JSON payload always sets `parse: "none"`, `link_names: false`, `unfurl_links: false`, `unfurl_media: false`.
+`digest` builds the native Slack card from the effective graph, with a gate
+table, ranked actions, source coverage, and a Proof thread for displayed
+standup evidence. Slack text is escaped and every payload is checked against
+Block Kit limits before delivery. Offline artifact mode writes native payload
+JSON or an HTML preview, using the captured snapshot time to render.
 
----
+`--post-slack` claims `delivery/<UTC date>.json` under `sync.lock` after all
+payloads pass validation and before the first Slack request. The marker records
+`attempted_at` and an `outcome` of `delivered`, `partial`, or `uncertain`.
+A claim for the same date returns `delivery_already_attempted` and exits `1`.
+The CLI retains the claim after any Slack result. Offline and summary-only
+runs do not access the delivery directory.
 
 ## 5. Layer B — Direct Google Drive Transcripts, Drift Analyzer & `DashPM` Orca Bot
 
@@ -348,8 +149,9 @@ calendar:                            # Optional when drive.folder_id is set
   - `drive-cursor.json` and `drift-report.json` record a `source_fingerprint` (SHA-256 of the canonical folder ID, calendar ID, sorted case-folded title patterns, and sorted recurring event IDs). A mismatch aborts `fetch-transcripts` (`source_mismatch`) until `--reset-cursor`, and makes `drift` refuse and `digest --include-drift` omit findings from another source. Legacy cursors and reports without a fingerprint are bound to their Drive folder alone.
 - **Verified Evidence-Grounded Drift Analyzer (`roadmap-drift`):**
   - Produces `$DASH_ROADMAP_STATE_DIR/teams/<team>/drift-report.json` (`schema_version: 1`).
+  - `about` references graph nodes by ID. Optional `supports` references an emitted action and requires transcript evidence anchored to that action. The prompt projects PRs and epics from the effective graph.
   - **Deterministic Citation Verifier (runs before rendering/posting):** Every finding (`on_plan | slipping | blocked | off_plan | scope_shift`) MUST contain a **non-empty** `citations[]` array of typed citations (`type: "snapshot"` or `type: "transcript"`), and EVERY citation MUST pass hard verification:
-    - **Snapshot citations (`type: "snapshot"`):** `pr_key`, `stage`, and `age_hours` (computed deterministically as `floor((snapshot.generated_at - pr.since) / 3600)` when `pr.since` is present, else `null`) MUST match the current `roadmap-state.json` for the same `team`.
+    - **Snapshot citations (`type: "snapshot"`):** `pr_key`, `stage`, and `age_hours` (computed as `floor((snapshot.generated_at - pr.hygiene.since) / 3600)` when present, else `null`) MUST match the PR in the effective `graph.prs` of the current team snapshot. A masked or unavailable hygiene stage cannot be cited.
     - **Transcript citations (`type: "transcript"`):** `transcript_file_id`, `transcript_sha256`, non-empty `speaker`, and **non-empty exact verbatim substring span** (`quote` + byte/char span verified present verbatim inside the hashed local transcript file) MUST match before the finding is accepted. Any unverified or empty-citation finding is dropped and logged as a verification error.
 
 ---
@@ -378,4 +180,4 @@ Aligned with sibling track `dashboard` (`msg_a748a33a1a00`):
 ## 7. Future Phases (Out of 2–3 Day MVP Scope)
 
 - **Phase 2 (Hosted Team Bot):** Migrate `DashPM` from Orca bot to a hosted container (`dashpay/infra` AWS, non-root `uid 65532`, Slack Socket Mode, scoped GitHub App, Slack user-ID RBAC, interactive Approve/Dismiss mutation buttons, dedicated LLM API). Reuses 100% of `dashpay/roadmap` CLI, schemas, and skills.
-- **Phase 4 (Multi-Team Expansion):** Onboard **Dash Core** (`teams/core/`: `dashpay/dash`, Project #1 `Core Dev Backlog`, Core 25.0/25.1 PQAI gates) and **Mobile** (`teams/mobile/`: iOS/Android wallet repos) using the exact same `teams/<team>/` config, per-repo branch/milestone lists, `status_mapping`, and state schema with zero rewrite.
+- **Phase 4 (Multi-Team Expansion):** Onboard **Dash Core** (`teams/core/`: `dashpay/dash`, Project #1 `Core Dev Backlog`, Core 25.0/25.1 PQAI gates) and **Mobile** (`teams/mobile/`: iOS/Android wallet repos) using the exact same `teams/<team>/` config, per-repo branch/milestone lists, and state schema with zero rewrite.

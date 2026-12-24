@@ -364,7 +364,7 @@ def test_action_days_consecutive_same_day_weekend_disappearance_and_return(monke
         values = state.read_json(sync.SNAPSHOT)["graph"]["action_days"]
         assert values.get("decide:D-1") == expected
         assert state.read_json(f"graph-history/{now.date()}.json")["days"]["values"] == values
-        assert "graph" not in state.read_json(f"history/{now.date()}.json")
+        assert not state.list_dir("history")
 
 
 @pytest.mark.parametrize("source", ["questions", "expectations", "unknown item"])

@@ -1,5 +1,5 @@
 
-"""GitHub transport and complete, cursor-based Project and repository reads."""
+"""GitHub transport and complete, cursor-based repository reads."""
 
 import json
 import re
@@ -8,37 +8,16 @@ from urllib.parse import urlsplit
 
 from .config import REPO_PATTERN
 
-API = "https://api.github.com"
 PAGE_INFO = "pageInfo { hasNextPage endCursor }"
-OPTION = "id name color description"
-FIELDS = f"""
-  __typename
-  ... on ProjectV2FieldCommon {{ id name dataType }}
-  ... on ProjectV2SingleSelectField {{ options {{ {OPTION} }} }}
-"""
 IDENTITY = "id number repository { nameWithOwner }"
-ISSUE = f"{IDENTITY} title body authorAssociation"
-VALUE = """
-  __typename
-  ... on ProjectV2ItemFieldSingleSelectValue { name optionId }
-  ... on ProjectV2ItemFieldTextValue { text }
-"""
-ITEM = """
-  id isArchived type
-  content { __typename ... on DraftIssue { title } ... on Issue { id title } }
-"""
 PR = f"""
-  {IDENTITY} title body baseRefName headRefName isCrossRepository isDraft mergeable reviewDecision
+  {IDENTITY} title baseRefName headRefName isCrossRepository isDraft
   author {{ login }} milestone {{ title }}
   closingIssuesReferences(first: 30) {{
     nodes {{ {IDENTITY} }}
     totalCount {PAGE_INFO}
   }}
 """
-LINK = re.compile(r'<([^<>]+)>\s*((?:;\s*[^,]+)*)')
-REL = re.compile(r'(?:^|;)\s*rel\s*=\s*(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
-
-
 class IncompleteReadError(RuntimeError):
     """GitHub did not provide a complete required result."""
 
@@ -99,36 +78,37 @@ def connection(fetch, *, label, first=None):
         page = None
 
 
-def next_link(headers):
-    matches = []
-    for value in headers:
-        position = 0
-        for entry in LINK.finditer(value):
-            delimiter = value[position:entry.start()].strip()
-            require(delimiter == ("," if position else ""), "Malformed GitHub Link header")
-            url, params = entry.groups()
-            position = entry.end()
-            if any("next" in (quoted or bare).split() for quoted, bare in REL.findall(params)):
-                matches.append(url)
-        require(not value[position:].strip(), "Malformed GitHub Link header")
-    require(len(matches) <= 1, "Multiple GitHub next links")
-    return matches[0] if matches else None
-
-
 class GitHubClient:
-    def __init__(self, *, allow_writes=False):
-        self.allow_writes = allow_writes
+    def get(self, endpoint):
+        return self._read(endpoint)
 
-    def request(self, method, url, body=None, *, expected_status=None):
-        parsed = urlsplit(url)
-        require(parsed.scheme == "https" and parsed.netloc == "api.github.com"
-                and parsed.path.startswith("/") and not parsed.fragment, "Unsafe GitHub API URL")
-        path = parsed.path.removeprefix("/") + (f"?{parsed.query}" if parsed.query else "")
-        args = ["gh", "api", "--hostname", "github.com", "--method", method, "--include", "--", path]
+    def graphql(self, query, **variables):
+        data = self._read("/graphql", query=query, variables=variables)
+        require(isinstance(data, dict) and not data.get("errors"),
+                f"GitHub GraphQL errors: {str(data.get('errors') if isinstance(data, dict) else data)[:500]}")
+        return scope(data, "data")
+
+    def _read(self, endpoint, *, query=None, variables=None):
+        # Only relative API paths may reach gh, with no placeholder expansion or host override.
+        require(isinstance(endpoint, str) and re.fullmatch(
+            r"/?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?:\?[A-Za-z0-9_.~%&=+,-]+)?", endpoint
+        ), "Unsafe GitHub API endpoint")
+        parsed = urlsplit(endpoint)
+        require(not {".", ".."}.intersection(parsed.path.split("/")), "Unsafe GitHub API path")
+        path = endpoint.removeprefix("/")
+        args = ["gh", "api", "--hostname", "github.com"]
         content = None
-        if body is not None:
-            args[-2:-2] = ["--input", "-"]
-            content = json.dumps(body).encode()
+        if query is None and variables is None:
+            require(parsed.path.strip("/").casefold() != "graphql", "Expected a GitHub REST endpoint")
+            args += ["--method", "GET"]
+        else:
+            require(endpoint == "/graphql" and isinstance(variables, dict) and isinstance(query, str)
+                    and re.match(r"[ \t\r\n]*(?:query\b|\{)", query, re.ASCII)
+                    and not re.search(r"\b(?:mutation|subscription)\b", query, re.ASCII),
+                    "Expected a read-only GitHub GraphQL query")
+            args += ["--method", "POST", "--input", "-"]
+            content = json.dumps({"query": query, "variables": variables}).encode()
+        args += ["--include", "--", path]
         try:
             response = subprocess.run(args, input=content, capture_output=True, timeout=90, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -136,67 +116,16 @@ class GitHubClient:
         raw_headers, separator, payload = response.stdout.replace(b"\r\n", b"\n").partition(b"\n\n")
         detail = response.stderr.decode(errors="replace").strip()[:500]
         require(separator and raw_headers, f"GitHub request failed for {parsed.path}: {detail}")
-        status, *headers = raw_headers.decode("iso-8859-1").splitlines()
+        status, *_ = raw_headers.decode("iso-8859-1").splitlines()
         match = re.match(r"HTTP/\S+ (\d{3})(?: |$)", status)
         require(match, f"GitHub request failed: {status}")
         code = int(match[1])
-        if response.returncode or not 200 <= code < 300 or (expected_status is not None and code != expected_status):
+        if response.returncode or not 200 <= code < 300:
             raise GitHubHTTPError(code, f"GitHub request failed for {parsed.path} ({code}): {detail or status}")
-        links = [line.partition(":")[2].strip() for line in headers if line.lower().startswith("link:")]
         try:
-            return json.loads(payload) if payload.strip() else None, links
+            return json.loads(payload) if payload.strip() else None
         except (ValueError, UnicodeError) as exc:
             raise IncompleteReadError(f"Invalid response from GitHub: {parsed.path}") from exc
-
-    def graphql(self, query, **variables):
-        require(self.allow_writes or re.match(r"\s*(?:query\b|\{)", query),
-                "GitHub GraphQL writes are disabled")
-        data, _ = self.request("POST", f"{API}/graphql", {"query": query, "variables": variables})
-        require(isinstance(data, dict) and not data.get("errors"),
-                f"GitHub GraphQL errors: {str(data.get('errors') if isinstance(data, dict) else data)[:500]}")
-        return scope(data, "data")
-
-    def rest_list(self, endpoint):
-        result, visited = [], set()
-        url = f"{API}/{endpoint}"
-        while url:
-            require(url not in visited, "Repeated GitHub REST pagination link")
-            visited.add(url)
-            page, links = self.request("GET", url)
-            require(isinstance(page, list) and all(isinstance(row, dict) for row in page),
-                    f"Incomplete GitHub REST collection: {endpoint}")
-            result.extend(page)
-            url = next_link(links)
-        return result
-
-    def rest_write(self, method, endpoint, body):
-        require(self.allow_writes and method in {"POST", "PATCH"}, "GitHub REST writes are disabled")
-        result, _ = self.request(method, f"{API}/{endpoint}", body)
-        require(isinstance(result, dict), "Missing GitHub mutation result")
-        return result
-
-    def mutate(self, name, input_, selection):
-        require(self.allow_writes, "GitHub GraphQL writes are disabled")
-        type_name = name[0].upper() + name[1:] + "Input"
-        query = f"mutation ($input: {type_name}!) {{ {name}(input: $input) {{ {selection} }} }}"
-        return scope(self.graphql(query, input=input_), name)
-
-    def project(self, org, number):
-        query = """query ($org: String!, $number: Int!) {
-          organization(login: $org) { id projectV2(number: $number) { id url } }
-        }"""
-        organization = scope(self.graphql(query, org=org, number=number), "organization")
-        return scope(organization, "projectV2") | {"org_id": organization["id"]}
-
-    def node(self, kind, node_id, selection):
-        query = f"query ($id: ID!) {{ node(id: $id) {{ __typename ... on {kind} {{ {selection} }} }} }}"
-        result = self.graphql(query, id=node_id)
-        require("node" in result, f"Missing GitHub node for {kind}")
-        node = result["node"]
-        if node is not None:
-            require(isinstance(node, dict) and node.get("__typename") == kind,
-                    f"Unexpected GitHub node type for {kind}")
-        return node
 
     def node_collection(self, kind, node_id, name, selection, *, first=None):
         def page(cursor):
@@ -208,53 +137,6 @@ class GitHubClient:
             return scope(self.graphql(query, id=node_id, cursor=cursor), "node", name)
 
         return connection(page, label=f"{kind}.{name}", first=first)
-
-    def fields(self, project_id):
-        return self.node_collection("ProjectV2", project_id, "fields", FIELDS)
-
-    def project_items(self, project_id, names):
-        # A direct field lookup is singular, so there are no per-item field-value pages.
-        values = item_values(names)
-
-        def page(cursor):
-            query = f"""query ($id: ID!, $cursor: String) {{
-              node(id: $id) {{ ... on ProjectV2 {{
-                items(first: 50, after: $cursor, archivedStates: [ARCHIVED, NOT_ARCHIVED]) {{
-                  nodes {{ {ITEM} {values} }}
-                  totalCount {PAGE_INFO}
-                }}
-              }} }}
-            }}"""
-            return scope(self.graphql(query, id=project_id, cursor=cursor), "node", "items")
-
-        return connection(page, label="ProjectV2.items")
-
-    def project_item(self, item_id, names):
-        return self.node("ProjectV2Item", item_id, f"{ITEM} project {{ id }} {item_values(names)}")
-
-    def issue_project_items(self, issue_id):
-        return self.node_collection("Issue", issue_id, "projectItems", "id project { id }")
-
-    def field(self, field_id):
-        return self.node("ProjectV2SingleSelectField", field_id, FIELDS)
-
-    def repository(self, repo):
-        org, name = repo.split("/")
-        query = "query ($org: String!, $name: String!) { repository(owner: $org, name: $name) { id } }"
-        return scope(self.graphql(query, org=org, name=name), "repository")
-
-    def issues(self, repo):
-        org, name = repo.split("/")
-
-        def page(cursor):
-            query = f"""query ($org: String!, $name: String!, $cursor: String) {{
-              repository(owner: $org, name: $name) {{
-                issues(first: 100, after: $cursor) {{ nodes {{ {ISSUE} }} totalCount {PAGE_INFO} }}
-              }}
-            }}"""
-            return scope(self.graphql(query, org=org, name=name, cursor=cursor), "repository", "issues")
-
-        return connection(page, label=f"{repo}.issues")
 
     def open_prs(self, repo):
         org, name = repo.split("/")
@@ -276,55 +158,6 @@ class GitHubClient:
             pr["closing_issues"] = self.node_collection("PullRequest", pr["id"], "closingIssuesReferences",
                                                         IDENTITY, first=first)
         return rows
-
-    def subissues(self, issue_id):
-        return self.node_collection("Issue", issue_id, "subIssues", IDENTITY)
-
-    def milestones(self, repo):
-        return self.rest_list(f"repos/{repo}/milestones?state=all&per_page=100")
-
-    def label(self, repo, name):
-        labels = self.rest_list(f"repos/{repo}/labels?per_page=100")
-        return next((label for label in labels if label["name"].casefold() == name.casefold()), None)
-
-    def can_assign(self, repo, login):
-        try:
-            self.request("GET", f"{API}/repos/{repo}/assignees/{login}", expected_status=204)
-        except GitHubHTTPError as exc:
-            if exc.status == 404:
-                return False
-            raise
-        return True
-
-    def issue_types(self, organization_id):
-        return self.node_collection("Organization", organization_id, "issueTypes", "id name isEnabled")
-
-    def supports_option_ids(self):
-        query = '{ __type(name: "ProjectV2SingleSelectFieldOptionInput") { inputFields { name } } }'
-        fields = scope(self.graphql(query), "__type").get("inputFields")
-        require(isinstance(fields, list), "Cannot verify GitHub single-select option schema")
-        return any(field.get("name") == "id" for field in fields)
-
-    def find_users(self, logins):
-        query = "query { " + " ".join(
-            f"u{i}: user(login: {json.dumps(login)}) {{ id login }}" for i, login in enumerate(logins)
-        ) + " }"
-        data = self.graphql(query)
-        return {login.casefold(): scope(data, f"u{i}")["id"] for i, login in enumerate(logins)}
-
-    def create_issue(self, details):
-        return scope(self.mutate("createIssue", details, "issue { id number }"), "issue")
-
-    def update_item(self, project_id, item_id, field_id, value):
-        self.mutate("updateProjectV2ItemFieldValue", {
-            "projectId": project_id, "itemId": item_id, "fieldId": field_id, "value": value,
-        }, "projectV2Item { id }")
-
-
-def item_values(names):
-    return " ".join(f"{alias}: fieldValueByName(name: {json.dumps(name, ensure_ascii=False)}) {{ {VALUE} }}"
-                    for alias, name in names.items())
-
 
 def key_from_node(node):
     repo = scope(node, "repository").get("nameWithOwner")

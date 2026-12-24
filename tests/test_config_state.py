@@ -55,19 +55,10 @@ def test_invalid_team_rejected_before_path_access(team, tmp_path):
     ("releases", lambda data: data["releases"][0].update(branches="v5.2-dev")),
     ("config", lambda data: data["pr_hygiene"].update(base_url="http://invalid.example")),
     ("config", lambda data: data["pr_hygiene"].update(dashboard_url="https://invalid.example")),
-    ("config", lambda data: data["status_mapping"].update(todo=["Done"])),
-    ("config", lambda data: data["project_fields"].update(health=data["project_fields"]["status"])),
     ("releases", lambda data: data.update(active_release="10")),
     ("releases", lambda data: data.update(active_gates=["5.3 (PV17)"])),
-    ("releases", lambda data: data["epics"].append(data["epics"][0])),
-    ("releases", lambda data: data["epics"][0].update(gate="Other")),
-    ("releases", lambda data: data["epics"][0].update(release="Other")),
-    ("releases", lambda data: data["epics"][0].update(initial_status="Other")),
     ("releases", lambda data: data["releases"][0]["gates"][0].update(blocking="yes")),
     ("releases", lambda data: data["releases"][0].update(target_date="2027-02-30")),
-    ("releases", lambda data: data["pr_overrides"].update({"#6807": "5.2/pq-dashpay"})),
-    ("releases", lambda data: data["pr_overrides"].update({"DASHPAY/PLATFORM#6807": "5.2/pq-dashpay"})),
-    ("releases", lambda data: data["pr_overrides"].update({"dashpay/platform#1": "5.2/unknown"})),
 ])
 def test_rejects_invalid_config_and_releases(team_files, file, mutate):
     root, directory = team_files
@@ -85,18 +76,15 @@ def test_duplicate_yaml_mapping_keys(team_files):
 
 
 def test_canonical_platform_and_another_team(team_files, platform):
-    assert len(platform.releases) == 5 and len(platform.epics) == 18
+    assert len(platform.releases) == 5 and len(platform.overlay["gates"]) == 9
     assert platform.active_gates == ["5.2 Testing (Dec 15)", "5.2 Release"]
     assert platform.pr_hygiene["max_snapshot_age_hours"] == 3
-    assert platform.pr_overrides[("dashpay/platform", 6807)] == "5.2/pq-dashpay"
     root, directory = team_files
     other = directory.with_name("mobile")
     directory.rename(other)
     for file in other.iterdir():
         change(file, lambda data: data.update(team="mobile"))
-    change(other / "releases.yml", lambda data: data["pr_overrides"].update(
-        {"DASHPAY/TENDERDASH#6807": "5.2/pq-dashpay"}))
-    assert load_team("mobile", root).pr_overrides[("dashpay/tenderdash", 6807)] == "5.2/pq-dashpay"
+    assert load_team("mobile", root).team == "mobile"
 
 
 @pytest.mark.parametrize("target", ["../outside.json", "history/../outside.json", "./a.json", ".", "/x.json", "ä.json"])
@@ -163,13 +151,13 @@ def test_refuses_symlinks_at_all_levels(state, tmp_path, level):
     targets = {
         "root": state.team_root.parent.parent, "team": state.team_root,
         "directory": state.team_root / "history", "file": state.team_root / "history" / "item.json",
-        "lock": state.team_root / "bootstrap.lock",
+        "lock": state.team_root / "sync.lock",
     }
     target = targets[level]
     target.parent.mkdir(parents=True, exist_ok=True)
     target.symlink_to(sentinel if level in {"file", "lock"} else other)
     if level == "lock":
-        with pytest.raises(UnsafeStatePathError), state.bootstrap_lock():
+        with pytest.raises(UnsafeStatePathError), state.lock("sync.lock"):
             pytest.fail("Opened a symlink lock")
     else:
         with pytest.raises(UnsafeStatePathError):
