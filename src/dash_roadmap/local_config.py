@@ -14,7 +14,6 @@ LOCAL_FILE = "local.yml"
 MAX_BYTES = 64 * 1024
 DRIVE_FOLDER_SHAPE = re.compile(r"[A-Za-z0-9_-]{10,128}", re.ASCII)
 SLACK_CHANNEL_SHAPE = re.compile(r"[CGD][A-Z0-9]{8,20}", re.ASCII)
-SLACK_ORCA_SHAPE = re.compile(r"slack:T[A-Z0-9]{8,20}:[CGD][A-Z0-9]{8,20}", re.ASCII)
 SLACK_USER_SHAPE = re.compile(r"[UW][A-Z0-9]{8,20}", re.ASCII)
 # Template markers from the public setup guide; real IDs never contain these shapes.
 PLACEHOLDER = re.compile(r"(?i)replace[_-]?with[_-].*|.*\.\.\..*|<.*>|\$\{.*\}|placeholder|changeme")
@@ -34,7 +33,6 @@ DEFAULT_LOOKBACK_DAYS = 30
 MAX_LOOKBACK_DAYS = 365
 ENV_DRIVE = "DASH_ROADMAP_DRIVE_FOLDER_ID"
 ENV_SLACK = "DASH_ROADMAP_SLACK_CHANNEL_ID"
-ENV_SLACK_ORCA = "DASH_ROADMAP_SLACK_ORCA_TARGET"
 ENV_CALENDAR = "DASH_ROADMAP_CALENDAR_ID"
 ENV_CALENDAR_TITLES = "DASH_ROADMAP_CALENDAR_TITLES"
 # Keys of the canonical transcript-source description that `source_fingerprint` hashes.
@@ -130,7 +128,6 @@ class LocalConfig:
     account_hint: str | None = None
     calendar: CalendarConfig | None = None
     drive_search: DriveSearchConfig | None = None
-    slack_orca_target: str | None = None
 
     @property
     def source_fingerprint(self):
@@ -304,9 +301,6 @@ def parse(text, team):
         if slack.get("channel_id") is not None:
             values["slack_channel"] = checked_id(slack["channel_id"], SLACK_CHANNEL_SHAPE,
                                                     "slack.channel_id", LOCAL_FILE)
-        if slack.get("orca_target") is not None:
-            values["slack_orca_target"] = checked_id(slack["orca_target"], SLACK_ORCA_SHAPE,
-                                                     "slack.orca_target", LOCAL_FILE)
         leads = slack.get("mention_leads") or []
         if not isinstance(leads, list):
             raise LocalConfigError(f"{LOCAL_FILE}: slack.mention_leads must be a list")
@@ -370,8 +364,5 @@ def load_local(state, *, environ=None):
         values["drive_folder"] = checked_id(environ[ENV_DRIVE], DRIVE_FOLDER_SHAPE, "Drive folder ID", ENV_DRIVE)
     if environ.get(ENV_SLACK):
         values["slack_channel"] = checked_id(environ[ENV_SLACK], SLACK_CHANNEL_SHAPE, "Slack channel ID", ENV_SLACK)
-    if ENV_SLACK_ORCA in environ:
-        values["slack_orca_target"] = checked_id(environ[ENV_SLACK_ORCA], SLACK_ORCA_SHAPE,
-                                                 "slack.orca_target", ENV_SLACK_ORCA)
     values["calendar"] = calendar_config(values, environ)
     return LocalConfig(team, **values)

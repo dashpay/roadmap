@@ -3,10 +3,7 @@ team: platform
 display_name: Dash Platform
 github:
   org: dashpay
-  project_number: 3
   primary_repo: dashpay/platform
-  epic_label: roadmap-epic
-  trusted_author_associations: [OWNER, MEMBER, COLLABORATOR]
   repos:
     - name: dashpay/platform
       tracked_branches: [v5.2-dev, v5.3-dev, v6.0-dev]
@@ -29,23 +26,6 @@ pr_hygiene:
   base_url: https://pr-hygiene.services.dash.org
   dashboard_url: https://pr-hygiene.services.dash.org/
   max_snapshot_age_hours: 3
-project_fields:
-  release_gate: Release Gate
-  health: Health
-  pr_hygiene_summary: PR Hygiene Summary
-  status: Status
-  issue_type: Issue type
-  issue_type_epic_option: Epic
-  github_issue_type_name: null
-status_mapping:
-  done: [Done]
-  in_review: [In review / testing]
-  in_progress: [In Progress]
-  todo: [Todo]
-  ignored: [Will Not Implement]
-
 decisions:
   enabled: true
   base_url: https://decisions.services.dash.org
-  provider: http
-  max_items_in_digest: 5

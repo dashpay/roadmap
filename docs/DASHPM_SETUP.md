@@ -34,7 +34,6 @@ team: platform
 slack:
   stage: 1                                 # 1, 2, or 3 (see rollout below)
   channel_id: "REPLACE_WITH_SLACK_CHANNEL_ID"
-  # orca_target: "REPLACE_WITH_SLACK_ORCA_TARGET"  # optional Orca-format delivery
   mention_leads: ["REPLACE_WITH_SLACK_USER_ID"]
 drive:                                     # optional when calendar or drive_search is set
   folder_id: "REPLACE_WITH_DRIVE_FOLDER_ID"
@@ -129,16 +128,15 @@ report built from another source (with a warning) until `drift` runs again.
 | Variable | Used by | Notes |
 | --- | --- | --- |
 | `DASH_ROADMAP_GOOGLE_ACCESS_TOKEN` | `fetch-transcripts` | OAuth access token for an account that can read the transcript sources: `drive.readonly`, plus `calendar.readonly` for the `calendar` source and `documents.readonly` for `docs_api: true`. Tokens are short-lived; refresh before each run. Not needed for `drive_search`. |
-| `ORCA_CLI_COMMAND` | `fetch-transcripts`, `digest --post-orca-slack` | Optional path to the Orca CLI (defaults to `orca` on `PATH`). |
-| `DASH_ROADMAP_SLACK_ORCA_TARGET` | `digest --post-orca-slack` | Optional private override for `slack.orca_target`. Use `slack:<workspace-id>:<channel-id>`. |
-| `DASH_ROADMAP_DECISIONS_TOKEN` | `sync` | Optional read-only Decisions token. Requests use GET at the pinned `https://decisions.services.dash.org` origin. Without it, the digest shows `Blocking decisions · Register status unavailable`. |
+| `ORCA_CLI_COMMAND` | `fetch-transcripts` | Optional path to the Orca CLI (defaults to `orca` on `PATH`). |
+| `DASH_ROADMAP_DECISIONS_TOKEN` | `sync` | Required dedicated Decisions Register token. Requests use GET at the trusted `https://decisions.services.dash.org` origin. Without it, sync exits `3` and the card reads `Unknown`. |
 | `DASH_ROADMAP_LLM_URL` | `drift` | HTTPS endpoint ending in `/chat/completions` (OpenAI-compatible) or `/v1/messages` (Anthropic). Plain HTTP is accepted only for a loopback host (`127.0.0.1`, `::1`, `localhost`), such as a local OpenAI-compatible proxy at `http://127.0.0.1:8318/v1/chat/completions`. |
 | `DASH_ROADMAP_LLM_API_KEY` | `drift` | Key for a dedicated, isolated LLM API account. |
 | `DASH_ROADMAP_LLM_MODEL` | `drift` | Environment-selected model name. Set to `gpt-6.2-sol` for DashPM. |
 | `DASH_ROADMAP_LLM_TIMEOUT` | `drift` | Optional seconds to wait for the LLM reply, an integer from 10 to 600 (default 180). `drift` sends at most the 5 newest transcripts (50,000 characters in total) per request. |
 | `DASH_ROADMAP_SLACK_BOT_TOKEN` | `digest --post-slack` | Bot token with `chat:write`, used only by the CLI to post the digest to `slack.channel_id`. |
 
-`gh auth` with `read:project` covers `sync`. The CLI never logs tokens or keys.
+Authenticate the GitHub CLI with read access to the configured repositories. The CLI never logs tokens or keys.
 
 ## 4. Slack app and “Who can ask”
 
@@ -159,83 +157,98 @@ report built from another source (with a warning) until `drift` runs again.
 | 2 | Private leads channel | Ivan, Balazs, Sam | Leads confirm the digest is useful; no safety incidents. |
 | 3 | `#platform-internal` | Platform team (Slack user-ID RBAC) | Phase 2 hosted container is live (see below). |
 
-The bot never runs `bootstrap`, `sync --sync-project`, or `--apply` commands; leads run
-those in their own terminal. Using `digest --post-orca-slack` or `digest --post-slack`
-in the Stage 3 team channel requires explicit lead confirmation in the current conversation.
+Posting to the Stage 3 team channel requires explicit lead confirmation in
+the current conversation.
 
 ## 6. Daily commands
 
-### Phase 1 with Orca
-
-Orca supplies Google access for a configured `drive_search` source. The tool-less LLM
-endpoint serves `drift`. DashPM delivers through Slack's `chat.postMessage` API.
+Each cron step runs in a new shell. Use the approved checkout path, Orca
+executable, loopback LLM URL, and private LLM key from the automation configuration.
+Never open or print `slack.env` in an agent context. The shell sources it
+directly for the two commands that need it.
 
 ```sh
-uv run dash-roadmap sync --team platform --bot-safe
-uv run dash-roadmap fetch-transcripts --team platform --bot-safe
-uv run dash-roadmap drift --team platform --bot-safe
-uv run dash-roadmap digest --team platform --include-drift --post-slack --bot-safe
+set -a && . "$HOME/.dash-roadmap/slack.env" && set +a && \
+  uv run --directory "$HOME/Projects/dashpay/roadmap" dash-roadmap sync --team platform --bot-safe
+
+ORCA_CLI_COMMAND=/Applications/Orca.app/Contents/Resources/bin/orca \
+  uv run --directory "$HOME/Projects/dashpay/roadmap" dash-roadmap fetch-transcripts --team platform --bot-safe
+
+DASH_ROADMAP_LLM_URL=… DASH_ROADMAP_LLM_API_KEY=… DASH_ROADMAP_LLM_MODEL=gpt-6.2-sol \
+  uv run --directory "$HOME/Projects/dashpay/roadmap" dash-roadmap drift --team platform --bot-safe
+
+set -a && . "$HOME/.dash-roadmap/slack.env" && set +a && env -u DASH_ROADMAP_SLACK_CHANNEL_ID \
+  uv run --directory "$HOME/Projects/dashpay/roadmap" dash-roadmap digest --team platform --include-drift --post-slack --bot-safe
 ```
 
-The CLI posts a native gate table and three independent collapsible disclosures. It then
-threads the verified findings, complete meeting excerpts, transcript proofs, and PR
-observations beneath the returned Slack timestamp. The CLI validates the parent and every
-reply before posting. The bot never invokes `orca slack post` or `decide` directly
-and never reads `outbox/`, `history/`, or card, evidence, and preview files. If delivery
-is partial or uncertain, report it before considering another post.
+| Step | Result | Bot action |
+| --- | --- | --- |
+| Environment | Could not load | Stop and report `environment_missing`. |
+| Sync | `0` complete or `3` partial | Continue. A partial snapshot can include incomplete GitHub or PR Hygiene reads, an unread roadmap or decisions list, or a failed graph. Report the available counts and `register_available`. |
+| Sync | `1` or `2` | Stop and report the code. No post. |
+| Fetch transcripts | Nonzero | Record the code and continue with already mirrored transcripts. |
+| Drift | Nonzero | Record the code and continue. The digest reports standup notes unavailable when its snapshot has no matching verified report. |
+| Digest | `delivery_already_attempted` | Report that today's UTC delivery was already attempted. This is expected for a repeat run. |
+| Digest | Other nonzero result | Report the delivery codes and whether Slack accepted the parent when known. Never retry. |
+
+The 15:10 Bangkok schedule runs at 08:10 UTC. Run a cutover test in the bot's
+automation context between 07:00 Bangkok and the next scheduled run, and only
+after confirming that the same UTC date has neither a delivery marker nor an
+earlier successful post. Install the matching checkout, bot rules, skill, and
+automation together. Keep a private backup of all four for rollback. If an
+attempt was recorded, wait for a later UTC date before resuming a rollback.
+
+### What the bot reports during missing inputs
+
+| Situation | Report |
+| --- | --- |
+| PR Hygiene expired, stale, mixed, or incomplete | Card verdict `Unknown`. The card can still show register work and GitHub state. PR stage and lateness are masked. |
+| Roadmap unread, decisions read | Card verdict `Unknown`. Decisions blocking release PRs can still surface. If hygiene is good, approver conflicts can also surface. |
+| Roadmap unread and hygiene expired, decisions read | Card verdict `Unknown`. Only eligible blocking decisions and available standup signals can surface. |
+| Register token absent or expired | Report `register_available: false` and card verdict `Unknown`. The card can still verify standup signals and omits PR advice based on unread decisions. |
+| Decisions unread, roadmap read | Card verdict `Unknown`. Epics and gates can still be shown. Unread holds have IDs only. |
+| Questions unread | The freshness line names questions. The card suppresses answer and close-out actions. The verdict rule is unchanged. |
+| Expectations unread | The freshness line names expectations. A past active blocking gate with open epics becomes uncertain and the verdict is `Unknown`. Actions based on the uncertain date are suppressed. |
+| GitHub repository unread | Card verdict `Unknown`. The card can still show supported register actions and standup signals. |
+
+### Bot-safe output
+
+`--bot-safe` success includes `ok: true`. The command-specific fields are:
+
+- `sync` emits `team`, `status`, `open_prs`, `unknown_prs`,
+  `github_read_errors`, `register_available`, `graph_epics`, `graph_prs`,
+  `graph_linked_prs`, `gates_overdue`, `actions_p0`, `actions_p1`, and
+  `actions_p2`.
+- `fetch-transcripts` emits `team`, `status`, `dry_run`, `listed`,
+  `already_processed`, `fetched`, `would_fetch`, `skipped`, `skipped_stubs`,
+  `calendar_events`, `calendar_docs`, `search_files`, and `last_modified_time`.
+- `drift` emits `team`, `status`, `dry_run`, `written`, `findings`,
+  `rejected_findings`, and `annotations_dropped`.
+- `digest` emits `team`, `card`, `status`, `verdict`, `gates_overdue`,
+  `epics_open`, `actions_p0`, `actions_p1`, `actions_p2`, `signals`,
+  `signals_rejected`, and `warnings_count`. Once Slack accepts the parent,
+  delivery also includes `channel_redacted`, `ts`, `chars`, `main_posted`,
+  `evidence_attempted`, `evidence_posted`, and `evidence_chunks_posted`.
+  A card without Proof replies has both evidence flags false. A reply failure
+  sets `ok: false` and `error_code: slack_reply_failed`.
+
+Other errors emit `ok: false` and a fixed `error_code`. Stderr stays empty.
 
 ### Offline operator preview
 
-Use an explicit temporary state root containing copies of the team's snapshot, drift
-report, Drive cursor, and transcript files. The preview uses the copied cursor's source
-identity and re-verifies citations locally. It refuses the live state root, bot-safe mode,
-and posting flags.
+Use an explicit isolated root containing a version 2 snapshot and any copied
+drift report, transcript cursor, and transcripts. Preview rendering uses the
+snapshot time and re-verifies citations locally.
 
 ```sh
 uv run dash-roadmap digest --team platform --state-dir /tmp/dash-roadmap-preview --include-drift \
-  --slack-blocks-file latest-slack-blocks.json
+  --slack-blocks-file latest-slack-blocks.json --preview-html latest-preview.html
 ```
 
-Open `teams/platform/latest-slack-blocks.json` under the temporary root. The `parent` and
-`replies` contain the native Block Kit payloads. Delivery binds the channel and the parent
-timestamp. The optional Orca-format tools `--card-file`, `--preview-html`, and
-`--post-orca-slack` use Orca's card format.
-To enrich a legacy snapshot offline, place a private `preview-decisions.json` in the copied
-team directory with `fetched_at`, the Decisions API's `items` array, and the roadmap
-endpoint's response in `roadmap`. The CLI re-derives snapshot signals in memory.
-
-`--bot-safe` makes every `dash-roadmap` command print a single JSON object with fixed codes and integer
-counts, keep stderr empty, and report failures only as
-`{"ok": false, "error_code": "<code>"}`. It refuses commands that would print untrusted
-text (plain `digest`, `bootstrap`, `sync --sync-project`). Argument errors become
-`invalid_arguments`, and any unexpected failure becomes `unexpected_error`, so no usage
-text or traceback ever reaches the bot.
-
-| Exit code | Meaning | Bot action |
-| --- | --- | --- |
-| `0` | Success | Continue. |
-| `3` | `sync` wrote a snapshot, but GitHub reads were incomplete or PR Hygiene data was unavailable, stale, expired, mixed, or missing PRs | Continue; the digest carries the warning. |
-| `1` | Failure; `sync` wrote no new snapshot | Stop. Do not post to Slack. Report the `error_code`. |
-| `2` | Unsafe state path, invalid configuration or arguments, or unsupported `--bot-safe` command | Stop and report the `error_code`. |
-
-`--summary-only` prints `team`, `status`, `open_prs`, `linked_prs`, `unmapped_prs`,
-`unknown_prs`, `epics_done`, `epics_total`, `drift_verified_count`,
-`drift_rejected_count`, and `warnings_count`. PR totals come from the `totals` that
-`sync` records over all open PRs; older snapshots without them report
-`tracked_open_prs` instead of `open_prs`. `--post-slack` sends the escaped digest
-straight from the CLI to Slack (`parse: "none"`, no link names, no unfurls). Once Slack
-accepts the parent, stdout includes `ok`, `channel_redacted`, `ts`, `chars`,
-`main_posted`, `evidence_attempted`, `evidence_posted`, and `evidence_chunks_posted`.
-A reply failure also sets `error_code` to `slack_reply_failed`.
-
-Full digest text and drift details are for humans: read them in Slack, or run
-`digest --include-drift` (optionally `--format markdown`) and
-`drift --input-report <file> --dry-run` in your own terminal.
-`fetch-transcripts --dry-run` counts the files that would be downloaded without changing
-the cursor (it still lists Calendar events, reads Drive metadata, and runs the Drive
-search). With a `calendar` source, `fetch-transcripts` also prints `calendar_events`
-(matched events) and `calendar_docs` (attached documents outside the Drive folder); with a
-`drive_search` source it prints `search_files` (matching files no other source found).
+The JSON holds the native `parent` and `replies` payloads. The HTML displays
+the same card and Proof thread. Operators open these artifacts themselves.
+The CLI accepts only native Slack delivery and the supported offline outputs.
+Human terminal output is also available through plain `digest` and `show`.
 
 ## 7. Security and isolation boundary
 
@@ -262,17 +275,17 @@ Be precise about what actually isolates the bot.
 1. Raw GitHub and Drive text never goes into a host-enabled LLM session. The
    deterministic CLI fetches, escapes, renders, and posts it; the bot sees only exit
    codes, fixed status codes, booleans, validated refs, and integer counts. The CLI
-   captures the Orca Slack output and returns only validated delivery coordinates.
+   publishes through Slack and returns only validated delivery coordinates.
 2. `dash-roadmap drift` sends untrusted text only to a data-only HTTP LLM API: no tool
    definitions, no shell, no filesystem, with the data wrapped in
-   `<untrusted_github_state>` and `<untrusted_transcript>` blocks that carry a random
+   `<untrusted_github_state>`, `<untrusted_register>`, and `<untrusted_transcript>` blocks that carry a random
    per-request boundary. Responses containing tool calls are rejected.
 3. Every drift finding must cite the current snapshot (`pr_key`, `stage`, `age_hours`)
    or a hashed local transcript (`transcript_sha256`, `speaker`, verbatim `quote`).
    Findings with any failing citation are dropped and recorded with the reason, and the
    digest re-verifies stored findings before rendering them.
-4. Speaker attribution is checked only for presence; the quote and transcript hash are
-   checked exactly.
+4. The quote and transcript hash are checked exactly. A speaker counts as evidence
+   only when the cited quote is unique and belongs to the given speaker label.
 
 **Before Stage 3 (`#platform-internal`):** migrate to the Phase 2 hosted container
 (`dashpay/infra` on AWS, non-root `uid 65532`, scoped GitHub App token, Slack user-ID

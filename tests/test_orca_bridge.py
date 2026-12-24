@@ -1,8 +1,6 @@
 import functools
 import hashlib
 import json
-import os
-import stat
 import threading
 import urllib.request
 from datetime import UTC, datetime, timedelta
@@ -10,18 +8,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import yaml
+from drift_fixture import drift_fixture
 from test_drive_transcripts import FOLDER, TOKEN, FakeDrive, drive_file
-from test_sync_digest import drift_fixture
 
 from dash_roadmap import cli, drift, drive_transcripts
-from dash_roadmap.digest import plain, render
+from dash_roadmap.digest import plain
 from dash_roadmap.drift import (
     REPORT_FOLDER_KEY,
     DataOnlyLLM,
     DriftError,
     llm_shape,
     llm_timeout,
-    load_verified_drift,
     run_drift,
 )
 from dash_roadmap.drive_transcripts import (
@@ -520,7 +517,7 @@ def test_cli_fetch_prints_counts_only(state, capsys, monkeypatch):
     assert code == 0 and seen == [ACCOUNT, ACCOUNT]
     assert data == {"ok": True, "team": "platform", "status": "ok", "dry_run": False, "listed": 2,
                     "already_processed": 0, "fetched": 2, "would_fetch": 0, "skipped": 0, "skipped_stubs": 0, "search_files": 2,
-                    "last_modified_time": None}
+                    "last_modified_time": None, "calendar_events": 0, "calendar_docs": 0}
 
 
 def test_cli_orca_failures_are_fixed_codes(state, capsys, monkeypatch):
@@ -541,8 +538,9 @@ def test_cli_orca_failures_are_fixed_codes(state, capsys, monkeypatch):
 
 def search_only_drift(platform, state, monkeypatch):
     """A verified drift report and cursor bound to a drive_search source with no Drive folder."""
-    snapshot = drift_fixture(platform, state)
+    snapshot = drift_fixture(state, monkeypatch)
     monkeypatch.setattr(drift, "clock", lambda: datetime.fromisoformat(snapshot["generated_at"]))
+    monkeypatch.setattr(cli, "clock", drift.clock)
     fingerprint = source_fingerprint(None, None, SEARCH)
     cursor = state.read_json(CURSOR) | {FOLDER_KEY: None, SOURCE_KEY: fingerprint}
     state.write_json(CURSOR, cursor)
@@ -564,76 +562,14 @@ def test_drift_and_digest_work_with_a_search_only_source(platform, state, capsys
     stored = state.read_json("drift-report.json")
     assert stored[REPORT_FOLDER_KEY] is None and stored[SOURCE_KEY] == source_fingerprint(None, None, SEARCH)
     code, data = bot_safe(capsys, ["digest", *base, "--include-drift", "--summary-only"])
-    assert code == 0 and data["drift_verified_count"] == 1 and data["drift_rejected_count"] == 0
+    assert code == 0 and data["signals"] == 1 and data["signals_rejected"] == 0
 
     # Another search query voids both the transcripts and the stored report.
     write_local(state, drive_search={"query": "Core standup"})
     code, data = bot_safe(capsys, ["digest", *base, "--include-drift", "--summary-only"])
-    assert code == 0 and data["drift_verified_count"] == 0 and data["status"] == "warning"
+    assert code == 0 and data["signals"] == 0 and data["status"] == "warning"
     assert bot_safe(capsys, ["drift", *base, "--input-report", "candidate.json"]) == (
         1, {"ok": False, "error_code": "source_mismatch"})
-
-
-def test_digest_out_file_writes_the_digest_and_prints_only_its_size(platform, state, capsys, monkeypatch):
-    search_only_drift(platform, state, monkeypatch)
-    base = ["digest", "--team", "platform", "--state-dir", root(state), "--include-drift"]
-    code, data = bot_safe(capsys, [*base, "--out-file", "latest-digest.md"])
-    target = state.team_root / "latest-digest.md"
-    text = target.read_text()
-    assert code == 0 and data == {"ok": True, "team": "platform", "status": data["status"], "chars": len(text) - 1,
-                                  "out_file": "latest-digest.md", "warnings_count": data["warnings_count"]}
-    assert data["status"] in {"ok", "warning"} and type(data["warnings_count"]) is int
-    assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
-    assert "**Meeting & standup drift**" in text and "wallet slips" in text
-    assert "[Roadmap Project](https://github.com/orgs/dashpay/projects/" in text
-
-    code, data = bot_safe(capsys, [*base, "--format", "slack", "--out-file", "latest-digest.txt"])
-    slack_text = (state.team_root / "latest-digest.txt").read_text()
-    assert code == 0 and data["chars"] == len(slack_text) - 1 and "*Meeting &amp; standup drift*" in slack_text
-    assert "<https://github.com/orgs/dashpay/projects/" in slack_text
-
-    # Without --bot-safe the same fixed JSON is printed, never the digest.
-    assert cli.main([*base, "--out-file", "latest-digest.md"]) == 0
-    captured = capsys.readouterr()
-    assert captured.err == "" and "wallet slips" not in captured.out and "ok" not in json.loads(captured.out)
-
-
-@pytest.mark.parametrize("name", ["../escape.md", "sub/latest.md", ".hidden.md", "latest", "local.yml",
-                                  "roadmap-state.json", "drive-cursor.json", "drift-report.json",
-                                  "drive-transcripts.lock", "/tmp/latest.md", "latest digest.md", "x" * 300 + ".md"])
-def test_digest_out_file_rejects_paths_and_state_files(platform, state, capsys, monkeypatch, name):
-    search_only_drift(platform, state, monkeypatch)
-    before = sorted(path.name for path in state.team_root.iterdir())
-    argv = ["digest", "--team", "platform", "--state-dir", root(state), "--out-file", name]
-    assert bot_safe(capsys, argv) == (2, {"ok": False, "error_code": "unsafe_state_path"})
-    assert sorted(path.name for path in state.team_root.iterdir()) == before
-
-
-def test_digest_out_file_refuses_a_symlinked_target(platform, state, capsys, monkeypatch, tmp_path):
-    search_only_drift(platform, state, monkeypatch)
-    outside = tmp_path / "outside.md"
-    outside.write_text("untouched")
-    (state.team_root / "latest-digest.md").symlink_to(outside)
-    argv = ["digest", "--team", "platform", "--state-dir", root(state), "--out-file", "latest-digest.md"]
-    assert bot_safe(capsys, argv) == (2, {"ok": False, "error_code": "unsafe_state_path"})
-    assert outside.read_text() == "untouched"
-
-
-@pytest.mark.parametrize("extra", [["--summary-only"], ["--post-slack"], ["--format", "json"],
-                                   ["--out-file"]])
-def test_digest_out_file_excludes_other_delivery_modes(platform, state, capsys, monkeypatch, extra):
-    search_only_drift(platform, state, monkeypatch)
-    argv = ["digest", "--team", "platform", "--state-dir", root(state), *extra, "--out-file", "latest-digest.md"]
-    if extra == ["--out-file"]:
-        argv = argv[:-2]
-    assert bot_safe(capsys, argv) == (2, {"ok": False, "error_code": "invalid_arguments"})
-    assert not (state.team_root / "latest-digest.md").exists()
-
-
-def test_plain_digest_is_still_refused_under_bot_safe(platform, state, capsys, monkeypatch):
-    search_only_drift(platform, state, monkeypatch)
-    argv = ["digest", "--team", "platform", "--state-dir", root(state), "--format", "markdown"]
-    assert bot_safe(capsys, argv) == (2, {"ok": False, "error_code": "bot_safe_unsupported"})
 
 
 # LLM endpoint
@@ -676,15 +612,6 @@ def test_markdown_escapes_delimiters_and_defuses_autolinks():
     assert escaped == ("5.2 Testing \\(Dec 15\\) · dashpay/platform#3549 done! \\[x\\]\\(https∶//evil․example\\) "
                        "a\\|b c\\\\d")
     assert plain("**bold** <!here> & `code`", target="markdown") == "＊＊bold＊＊ ‹!here› & ｀code｀"
-
-
-def test_markdown_digest_has_no_stray_backslashes(platform, state, monkeypatch):
-    snapshot = search_only_drift(platform, state, monkeypatch)
-    text = render(snapshot, "markdown", drift=load_verified_drift(snapshot, state, None,
-                                                                    source_fingerprint(None, None, SEARCH)))
-    assert "[dashpay/platform#6807](https://github.com/dashpay/platform/pull/6807)" in text
-    assert "\\(" in text and "\\#" not in text and "\\!" not in text
-    assert "evil․example\\|click" in text
 
 
 def test_llm_timeout_defaults_to_180_seconds_and_accepts_an_override():

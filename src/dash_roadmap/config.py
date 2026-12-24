@@ -17,9 +17,6 @@ PR_KEY = re.compile(rf"({REPO_PATTERN})#([1-9][0-9]{{0,18}})", re.ASCII)
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", re.ASCII)
 SLUG = re.compile(r"[a-z0-9][a-z0-9._-]*", re.ASCII)
 DECISIONS_ORIGIN = "https://decisions.services.dash.org"
-HEALTH = ("On Track", "At Risk", "Blocked")
-STATUSES = ("done", "in_review", "in_progress", "todo", "ignored")
-TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 
 class ConfigError(ValueError):
@@ -43,24 +40,15 @@ class TeamConfig:
     display_name: str
     github: dict
     pr_hygiene: dict
-    project_fields: dict
-    status_mapping: dict
     active_release: str
     active_gates: list[str]
     releases: dict
-    gates: dict
-    epics: dict
-    pr_overrides: dict
     decisions: dict = field(default_factory=dict)
     overlay: dict = field(default_factory=dict)
 
     @property
     def repos(self):
         return self.github["repos"]
-
-    @property
-    def project_url(self):
-        return f"https://github.com/orgs/{self.github['org']}/projects/{self.github['project_number']}"
 
 
 def require(condition, message):
@@ -154,15 +142,11 @@ def read_yaml(file, team):
 
 
 def validate_settings(config):
-    object_keys(config, "schema_version team display_name github pr_hygiene project_fields status_mapping", ("decisions",))
+    object_keys(config, "schema_version team display_name github pr_hygiene", ("decisions",))
     string(config["display_name"])
     github = object_keys(config["github"],
-                         "org project_number primary_repo epic_label trusted_author_associations repos")
+                         "org primary_repo repos")
     require(LOGIN.fullmatch(string(github["org"])), "Invalid GitHub organization")
-    positive_int(github["project_number"])
-    string(github["epic_label"])
-    require(set(strings(github["trusted_author_associations"], nonempty=True)) <= TRUSTED,
-            "Invalid trusted author association")
     primary = repo_name(github["primary_repo"])
     require(primary.split("/")[0] == github["org"].lower(), "Primary repository must belong to the organization")
     repos = {}
@@ -187,25 +171,12 @@ def validate_settings(config):
     pct = hygiene.setdefault("max_missing_prs_pct", 10.0)
     require(type(pct) in (int, float) and 0 < pct <= 100, "Invalid PR Hygiene missing PR percentage")
     decisions = object_keys(config.setdefault("decisions", {}), "",
-                            ("enabled", "base_url", "provider", "max_items_in_digest"))
+                            ("enabled", "base_url"))
     require(type(decisions.setdefault("enabled", False)) is bool, "Invalid Decisions enabled flag")
     https_url(decisions.setdefault("base_url", DECISIONS_ORIGIN))
-    require(decisions.setdefault("provider", "http") in ("http", "isolated_cli"), "Invalid Decisions provider")
-    require(positive_int(decisions.setdefault("max_items_in_digest", 5)) <= 20, "Invalid Decisions item limit")
-    fields = object_keys(config["project_fields"], "release_gate health pr_hygiene_summary status "
-                         "issue_type issue_type_epic_option", ("github_issue_type_name",))
-    field_names = [string(fields[key]).casefold()
-                   for key in ("release_gate", "health", "pr_hygiene_summary", "status", "issue_type")]
-    require(len(set(field_names)) == len(field_names), "Duplicate Project field name")
-    string(fields["issue_type_epic_option"])
-    if fields.setdefault("github_issue_type_name", None) is not None:
-        string(fields["github_issue_type_name"])
-    mapping = object_keys(config["status_mapping"], " ".join(STATUSES))
-    strings([item for category in STATUSES for item in strings(mapping[category], nonempty=True)])
 
-
-def validate_releases(data, config):
-    object_keys(data, "schema_version team active_release active_gates releases epics pr_overrides")
+def validate_releases(data):
+    object_keys(data, "schema_version team active_release active_gates releases")
     releases, gates, milestones = {}, {}, set()
     overlay_gates, overlay_epics = {}, set()
     active = string(data["active_release"])
@@ -229,7 +200,7 @@ def validate_releases(data, config):
             require(isinstance(release_lead, str) and LOGIN.fullmatch(release_lead), "Invalid release lead")
             if release_id == active:
                 lead = release_lead
-        legacy_gates = []
+        release_gates = []
         for gate in sequence(release["gates"]):
             object_keys(gate, "name target_date blocking", ("label", "epics"))
             name = string(gate["name"])
@@ -248,43 +219,18 @@ def validate_releases(data, config):
             require(all(re.fullmatch(r"R-[1-9][0-9]{0,9}", key, re.ASCII) for key in gate_epics)
                     and overlay_epics.isdisjoint(gate_epics), f"Invalid or duplicate gate epic: {name}")
             overlay_epics.update(gate_epics)
-            legacy_gate = {key: value for key, value in gate.items() if key not in {"label", "epics"}}
-            legacy_gates.append(legacy_gate)
-            gates[name] = {**legacy_gate, "release": release_id}
+            gate_fields = {key: value for key, value in gate.items() if key not in {"label", "epics"}}
+            release_gates.append(gate_fields)
+            gates[name] = {**gate_fields, "release": release_id}
             overlay_gates[gate_id] = gates[name] | {
                 "id": gate_id, "label": label, "active": is_active, "epics": gate_epics,
             }
-        releases[release_id] = {key: value for key, value in release.items() if key != "lead"} | {"gates": legacy_gates}
+        releases[release_id] = {key: value for key, value in release.items() if key != "lead"} | {"gates": release_gates}
     require(active in releases, f"Unknown active release: {active}")
     require(all(gate in gates and gates[gate]["release"] == active for gate in active_gates),
             "Active gate must belong to the active release")
 
-    epics = {}
-    statuses = {name for names in config["status_mapping"].values() for name in names}
-    for epic in sequence(data["epics"]):
-        object_keys(epic, "key title release gate initial_status initial_health owners summary")
-        key = string(epic["key"])
-        release, gate = string(epic["release"]), string(epic["gate"])
-        require(release in releases, f"Unknown epic release: {release}")
-        require(gate in gates and gates[gate]["release"] == release, f"Unknown or mismatched epic gate: {gate}")
-        prefix, _, slug = key.partition("/")
-        require(prefix == release and SLUG.fullmatch(slug) and key not in epics,
-                f"Invalid or duplicate epic key: {key}")
-        string(epic["title"])
-        string(epic["summary"])
-        require(all(LOGIN.fullmatch(user) for user in strings(epic["owners"], nonempty=True)),
-                f"Invalid epic owner: {key}")
-        require(string(epic["initial_status"]) in statuses and string(epic["initial_health"]) in HEALTH,
-                f"Invalid initial status or health: {key}")
-        epics[key] = epic
-    overrides = {}
-    require(isinstance(data["pr_overrides"], dict), "Expected a PR override mapping")
-    for raw, epic in data["pr_overrides"].items():
-        key = pr_identity(raw)
-        require(key[0] in config["github"]["repos"] and key not in overrides and string(epic) in epics,
-                f"Unknown repo or epic, or duplicate PR override: {raw}")
-        overrides[key] = epic
-    return releases, gates, epics, overrides, {"lead": lead, "gates": overlay_gates}
+    return releases, {"lead": lead, "gates": overlay_gates}
 
 
 def load_team(team, root=Path(".")):
@@ -292,7 +238,7 @@ def load_team(team, root=Path(".")):
     config = read_yaml(directory / "config.yml", team)
     release_data = read_yaml(directory / "releases.yml", team)
     validate_settings(config)
-    releases, gates, epics, overrides, overlay = validate_releases(release_data, config)
+    releases, overlay = validate_releases(release_data)
     return TeamConfig(team, config["display_name"], config["github"], config["pr_hygiene"],
-                      config["project_fields"], config["status_mapping"], release_data["active_release"],
-                      release_data["active_gates"], releases, gates, epics, overrides, config["decisions"], overlay)
+                      release_data["active_release"], release_data["active_gates"], releases,
+                      config["decisions"], overlay)

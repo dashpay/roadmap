@@ -903,7 +903,7 @@ def mirror(state, local, client, *, calendar_client, search_client, dry_run, res
                 advance(item)
                 changed = True
         for item in attached_pending:
-            # Attached docs are tracked per file, so they never move the Drive folder watermark.
+            # Attached docs are tracked per file, so they never advance the Drive folder watermark.
             changed = process(item, attached=True) or changed
         for item in searched_pending:
             # Search results are tracked per file as well; a failed read aborts the run.

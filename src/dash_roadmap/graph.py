@@ -133,9 +133,10 @@ def pr_stacks(live, release):
         if head and pr.get("isCrossRepository") is not True:
             heads[repo, head].add((repo, number))
     roots = set()
+    branches = release.get("branches", [])
     for identity, pr in live.items():
         milestone = (pr.get("milestone") or {}).get("title")
-        if pr.get("baseRefName") in release["branches"] or milestone == release["milestone"]:
+        if pr.get("baseRefName") in branches or milestone == release["milestone"]:
             roots.add(identity)
         for parent in heads.get((identity[0], pr.get("baseRefName")), ()):
             if parent != identity:

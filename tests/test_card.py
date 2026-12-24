@@ -334,11 +334,11 @@ def test_register_links(monkeypatch):
 
 
 def cli_args(state):
-    return ["digest", "--card", "v2", "--team", "platform", "--state-dir", str(state.team_root.parent.parent)]
+    return ["digest", "--team", "platform", "--state-dir", str(state.team_root.parent.parent)]
 
 
 def test_combined_artifacts_run_without_v1_fields(state, graph, capsys, monkeypatch):
-    state.write_json("roadmap-state.json", {"team": "platform", "generated_at": STAMP, "graph": graph})
+    state.write_json("roadmap-state.json", {"team": "platform", "generated_at": STAMP, "graph": graph, "schema_version": 2})
     state.write_text("preview-decisions.json", "unreadable fixture")
     monkeypatch.setattr(cli, "clock", lambda: NOW + timedelta(days=3))
     args = ["--slack-blocks-file", "sample.json", "--preview-html", "sample.html"]
@@ -462,7 +462,7 @@ def test_failed_and_old_graphs_have_zero_counts_and_one_table(graph, state, monk
     graph["error"] = "secret graph error"
     monkeypatch.setattr(cli, "clock", lambda: NOW)
     for expected_code in ("the roadmap graph could not be built", "this snapshot is 4 h old, limit 3 h"):
-        snapshot = {"team": "platform", "generated_at": STAMP, "graph": graph}
+        snapshot = {"team": "platform", "generated_at": STAMP, "graph": graph, "schema_version": 2}
         state.write_json("roadmap-state.json", snapshot)
         argv = cli_args(state)
         assert cli.main(argv + ["--summary-only", "--bot-safe"]) == 0
@@ -499,7 +499,7 @@ def test_trim_reaches_last_action_then_refuses_oversize_parent(graph, monkeypatc
 
 
 def test_plain_card_expires_snapshot_at_render_time(state, graph, capsys, monkeypatch):
-    state.write_json("roadmap-state.json", {"team": "platform", "generated_at": STAMP, "graph": graph})
+    state.write_json("roadmap-state.json", {"team": "platform", "generated_at": STAMP, "graph": graph, "schema_version": 2})
     monkeypatch.setattr(cli, "clock", lambda: NOW + timedelta(hours=4))
     assert cli.main(cli_args(state)) == 0
     output = capsys.readouterr()

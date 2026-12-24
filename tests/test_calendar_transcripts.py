@@ -442,7 +442,7 @@ def test_cli_prints_calendar_counts_without_untrusted_titles(state, capsys, monk
     assert code == 0 and HOSTILE not in json.dumps(data)
     assert data == {"ok": True, "team": "platform", "status": "ok", "dry_run": False, "listed": 1,
                     "already_processed": 0, "fetched": 1, "would_fetch": 0, "skipped": 0, "skipped_stubs": 0, "calendar_events": 1,
-                    "calendar_docs": 1, "last_modified_time": None}
+                    "calendar_docs": 1, "search_files": 0, "last_modified_time": None}
 
 
 def raising_opener(monkeypatch, error):

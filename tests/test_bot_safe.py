@@ -100,7 +100,7 @@ def test_bot_safe_folder_mismatch_and_unsafe_path(state, capsys, monkeypatch, tm
     assert (code, data) == (2, {"ok": False, "error_code": "local_config_invalid"})
 
 
-@pytest.mark.parametrize("argv", [["digest"], ["digest", "--format", "markdown"], ["bootstrap"]])
+@pytest.mark.parametrize("argv", [["digest"], ["digest", "--preview-html", "preview.html"]])
 def test_bot_safe_refuses_commands_that_print_untrusted_text(state, capsys, argv):
     code, data = bot_safe(capsys, [*argv, "--team", "platform", "--state-dir", root(state)])
     assert (code, data) == (2, {"ok": False, "error_code": "bot_safe_unsupported"})
@@ -111,39 +111,11 @@ def test_bot_safe_missing_snapshot(state, capsys):
     assert (code, data) == (1, {"ok": False, "error_code": "state_file_missing"})
 
 
-def sync_result(errors=None, available=True):
-    return {"team": "platform", "github_read_errors": errors or {}, "pr_hygiene": {"available": available},
-            "open_prs": 4, "linked_prs": 1, "unmapped_prs": 2, "unknown_prs": 1, "epics": 18,
-            "summary_updates": [{"value": HOSTILE}], "applied_summaries": [], "warnings": [HOSTILE]}
-
-
-@pytest.mark.parametrize("result, code, status", [
-    (sync_result(), 0, "complete"),
-    (sync_result({"dashpay/platform": HOSTILE}), 3, "partial"),
-    (sync_result(available=False), 3, "partial"),
-])
-def test_sync_exit_codes_distinguish_partial_from_fatal(state, capsys, monkeypatch, result, code, status):
-    monkeypatch.setattr(cli, "GitHubClient", lambda allow_writes: None)
-    monkeypatch.setattr(cli, "sync", lambda *args, **kwargs: result)
-    argv = ["sync", "--team", "platform", "--state-dir", root(state)]
-    assert cli.main(argv) == code
-    capsys.readouterr()
-    exit_code, data = bot_safe(capsys, argv)
-    assert exit_code == code and HOSTILE not in json.dumps(data)
-    assert data == {"ok": True, "team": "platform", "status": status, "open_prs": 4, "linked_prs": 1,
-                    "unmapped_prs": 2, "unknown_prs": 1, "epics": 18,
-                    "github_read_errors": len(result["github_read_errors"]),
-                    "decisions_available": False, "decisions_open": 0, "decisions_active_blocking": 0,
-                    "epics_overdue": 0, "epics_changed": 0, "register_available": False,
-                    "graph_epics": 0, "graph_prs": 0, "graph_linked_prs": 0,
-                    "actions_p0": 0, "actions_p1": 0, "actions_p2": 0}
-
-
 @pytest.mark.parametrize("error, error_code", [(IncompleteReadError(HOSTILE), "github_incomplete_read"),
                                                (ValueError(HOSTILE), "invalid_data"),
                                                (OSError(HOSTILE), "io_error")])
 def test_sync_fatal_failure_exits_one(state, capsys, monkeypatch, error, error_code):
-    monkeypatch.setattr(cli, "GitHubClient", lambda allow_writes: None)
+    monkeypatch.setattr(cli, "GitHubClient", lambda: None)
 
     def fail(*args, **kwargs):
         raise error
@@ -210,25 +182,10 @@ def test_argument_errors_without_bot_safe_keep_argparse_behavior(capsys):
     assert raised.value.code == 2 and "required" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("hygiene", [
-    {"available": True, "mixed_snapshots": True},
-    {"available": True, "stale_repos": ["dashpay/platform"]},
-    {"available": True, "expired_repos": ["dashpay/platform"]},
-    {"available": True, "missing_prs_count": 2},
-])
-def test_sync_partial_exit_matches_digest_warning_conditions(state, capsys, monkeypatch, hygiene):
-    result = sync_result()
-    result["pr_hygiene"] = {"mixed_snapshots": False, "stale_repos": [], "expired_repos": [],
-                            "missing_prs_count": 0} | hygiene
-    monkeypatch.setattr(cli, "GitHubClient", lambda allow_writes: None)
-    monkeypatch.setattr(cli, "sync", lambda *args, **kwargs: result)
-    code, data = bot_safe(capsys, ["sync", "--team", "platform", "--state-dir", root(state)])
-    assert code == 3 and data["status"] == "partial"
-
-
 def test_bot_safe_digest_reports_unsafe_drift_report_path(state, capsys, monkeypatch, tmp_path):
     from test_drift import make_state
-    snapshot = make_state() | {"gates": [], "pr_hygiene": {"available": True}, "recommended_actions": []}
+    snapshot = make_state()
+    monkeypatch.setattr(cli, "clock", lambda: cli.valid_time(snapshot["generated_at"])[0])
     state.write_json("roadmap-state.json", snapshot)
     outside = tmp_path / "outside.json"
     outside.write_text("{}")
@@ -239,49 +196,14 @@ def test_bot_safe_digest_reports_unsafe_drift_report_path(state, capsys, monkeyp
     assert (code, data) == (2, {"ok": False, "error_code": "unsafe_state_path"})
 
 
-def test_bot_safe_small_lag_and_decisions_outage_do_not_set_partial(state, capsys, monkeypatch):
-    report = sync_result() | {"decisions": {"available": False, "open_count": 0, "active_blocking_count": 0,
-                                            "error": HOSTILE},
-                              "epics_overdue": 2, "epics_changed": 1}
-    report["pr_hygiene"].update(missing_prs_count=5, missing_prs_exceeded=False)
-    monkeypatch.setattr(cli, "GitHubClient", lambda allow_writes: None)
-    monkeypatch.setattr(cli, "sync", lambda *args, **kwargs: report)
-    code, data = bot_safe(capsys, ["sync", "--team", "platform", "--state-dir", root(state)])
-    assert code == 0 and data["status"] == "complete" and data["decisions_available"] is False
-    assert data["epics_overdue"] == 2 and data["epics_changed"] == 1
-    assert HOSTILE not in json.dumps(data)
-
-
-@pytest.mark.parametrize("failed, expected", [(False, (5, 2, 4)), (True, (0, 0, 0))])
-def test_sync_action_counters_are_batched_and_bot_safe_only(state, capsys, monkeypatch, failed, expected):
-    from graph_fixture import NOW, config
-    from test_graph import build
-
-    from dash_roadmap.graph import failed_graph
-    from dash_roadmap.sync import graph_counts
-
-    sample = failed_graph(config(), NOW, "graph_invalid") if failed else build(monkeypatch)
-    result = sync_result() | graph_counts(sample, NOW)
-    monkeypatch.setattr(cli, "GitHubClient", lambda allow_writes: None)
-    monkeypatch.setattr(cli, "sync", lambda *args, **kwargs: result)
-    argv = ["sync", "--team", "platform", "--state-dir", root(state)]
-    code, data = bot_safe(capsys, argv)
-    assert code == 0
-    keys = ("actions_p0", "actions_p1", "actions_p2")
-    assert tuple(data[key] for key in keys) == expected
-    assert all(type(data[key]) is int for key in keys)
-    assert cli.main(argv) == 0
-    plain = capsys.readouterr()
-    assert plain.err == "" and set(keys).isdisjoint(json.loads(plain.out))
-
-
 def test_drift_bot_safe_annotation_counter(state, monkeypatch, capsys):
     from graph_fixture import FOLDER, meetings, report, signal_finding, signal_snapshot
 
     monkeypatch.setenv("DASH_ROADMAP_DRIVE_FOLDER_ID", FOLDER)
-    snapshot = signal_snapshot(None)
-    snapshot.pop("graph")
-    snapshot.update(schema_version=1, project_url=cli.load_team("platform").project_url)
+    from test_graph import build
+
+    snapshot = signal_snapshot(build(monkeypatch))
+    monkeypatch.setattr(drift, "clock", lambda: NOW)
     state.write_json("roadmap-state.json", snapshot)
     finding = signal_finding(meetings(state)(), reason=HOSTILE)
     finding.pop("about")
@@ -302,7 +224,7 @@ def test_v2_bot_safe_keys_and_expiry(state, capsys, monkeypatch, mode):
     graph = build(monkeypatch)
     graph["epics"]["R-101"]["title"] = HOSTILE
     graph["hygiene"]["oldest_at"] = "2026-12-21T06:01:00Z"
-    state.write_json("roadmap-state.json", {"team": "platform", "generated_at": STAMP, "graph": graph})
+    state.write_json("roadmap-state.json", {"team": "platform", "generated_at": STAMP, "graph": graph, "schema_version": 2})
     monkeypatch.setattr(cli, "clock", lambda: NOW + timedelta(minutes=2))
     monkeypatch.setenv("DASH_ROADMAP_SLACK_CHANNEL_ID", "C" * 9)
     monkeypatch.setenv(slack.ENV_TOKEN, "test-token")
@@ -313,7 +235,7 @@ def test_v2_bot_safe_keys_and_expiry(state, capsys, monkeypatch, mode):
         return {"ok": True, "channel_redacted": "C…", "ts": "1.2", "chars": len(payload["text"])}
 
     monkeypatch.setattr(slack, "send_message", send)
-    code, data = bot_safe(capsys, ["digest", "--card", "v2", "--team", "platform", "--state-dir", root(state), mode])
+    code, data = bot_safe(capsys, ["digest", "--team", "platform", "--state-dir", root(state), mode])
     keys = {"ok", "team", "card", "status", "verdict", "gates_overdue", "epics_open",
             "actions_p0", "actions_p1", "actions_p2", "signals", "signals_rejected", "warnings_count"}
     if mode == "--post-slack":
@@ -336,7 +258,7 @@ def test_v2_bot_safe_keys_and_expiry(state, capsys, monkeypatch, mode):
     (["--out-file", "sample.md"], "invalid_arguments"),
 ])
 def test_v2_refuses_unsupported_modes(state, capsys, extras, reason):
-    argv = ["digest", "--card", "v2", "--team", "platform", "--state-dir", root(state), *extras]
+    argv = ["digest", "--team", "platform", "--state-dir", root(state), *extras]
     assert bot_safe(capsys, argv) == (2, {"ok": False, "error_code": reason})
 
 
@@ -356,7 +278,7 @@ def test_v2_bot_safe_keeps_every_untrusted_field_out_of_stdout(state, capsys, mo
         return {"ok": True, "channel_redacted": "C…", "ts": "1.2", "chars": len(payload["text"])}
 
     monkeypatch.setattr(slack, "send_message", send)
-    argv = ["digest", "--card", "v2", "--team", "platform", "--state-dir", root(state), "--include-drift", mode]
+    argv = ["digest", "--team", "platform", "--state-dir", root(state), "--include-drift", mode]
     code, data = bot_safe(capsys, argv)
     assert code == 0 and data["ok"] is True
     assert FIELD_SENTINEL not in json.dumps(data)
