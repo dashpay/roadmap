@@ -31,6 +31,7 @@ from .digest import (
 from .drive_transcripts import SHA256
 from .graph import available, unread_projection, valid_time
 from .pr_hygiene import isoformat
+from .qa import qa_line
 from .slack_blocks import InvalidBlocks, validate_message
 
 TABLE_COLUMNS = 4
@@ -187,7 +188,7 @@ def message_entry(value, **kwargs):
 
 
 class Card:
-    def __init__(self, graph, config, now, signal_set, active_files):
+    def __init__(self, graph, config, now, signal_set, active_files, qa=None):
         if graph["error"]:
             graph = unread_projection(graph, "unavailable")
         self.graph = graph
@@ -195,6 +196,7 @@ class Card:
         self.config = config
         self.now = now
         self.release = graph["release"]["id"]
+        self.qa = qa
         self.origin = config.decisions.get("base_url", DECISIONS_ORIGIN)
         self.dashboard = config.pr_hygiene.get("dashboard_url", DEFAULT_DASHBOARD)
         self.primary = config.github["primary_repo"]
@@ -570,10 +572,14 @@ class Card:
                 scale.append(f"{natural_list(counts)} in the way")
         title = f"*{team} · {release} · {date_label}*"
         scale_line = "\n" + " · ".join(scale) if scale else ""
-        for limit in range(20, -1, -1):
-            heading = f"{title}\n{self.verdict_line('slack', limit)}{scale_line}"
-            if len(heading) <= 600:
-                return slack_section(heading)
+        settings = self.config.releases.get(self.release, {}).get("qa")
+        results = "\n" + qa_line(self.qa, self.release, settings["max_age_hours"], self.now) if settings else ""
+        # QA is informational: a heading too long to hold it is shown without it.
+        for extra in dict.fromkeys((results, "")):
+            for limit in range(20, -1, -1):
+                heading = f"{title}\n{self.verdict_line('slack', limit)}{scale_line}{extra}"
+                if len(heading) <= 600:
+                    return slack_section(heading)
         raise InvalidBlocks("Card heading does not fit")
 
     def table_holds(self, epic, keys):

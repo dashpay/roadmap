@@ -5,6 +5,7 @@
 The Decisions Register supplies epics, decisions, questions, and expectations.
 GitHub supplies open PRs and their closing issue references. PR Hygiene supplies
 stage, lateness, review requests, and objectors. The CLI reads all three.
+The QA dashboard supplies test result counts, which are informational only.
 Local commands publish snapshots and verified findings, and the digest can
 deliver them to a configured Slack channel.
 
@@ -61,6 +62,18 @@ declares a name, date, blocking flag, display label, and its register epic IDs
 (`R-n`). Unknown dates are null. The Platform 5.2 release target is
 `2027-01-15`.
 
+A release may declare `qa` with an HTTPS `url` and `max_age_hours`. The URL is
+the `qa-summary.json` that `dashpay/qa-dashboard-site` publishes: schema version
+1, testnet, with the contract ID, release, newest prerelease tag, and integer
+`cases`, `recorded`, `pass`, `fail`, `blocked`, and `skipped` counts per app and
+in total. `family_latest` counts the latest result on the current release
+family, and `newest_prerelease_only` the latest result on that prerelease's
+builds. Sync accepts only these fields, so no chain text enters the snapshot,
+and refuses a summary of another release or a response over 64 KiB. The card
+heading shows one QA line across all apps. A missing, invalid, or too old
+summary reads `QA data unavailable`. QA never changes the verdict, actions, or
+exit codes.
+
 ### 3.3 Private `local.yml`
 
 Schema version 1 contains the team and private bindings for `slack`, `drive`,
@@ -78,7 +91,8 @@ completely. An incomplete collection drops that repository's entire PR read.
 Register lists have independent completeness checks.
 
 The version 2 snapshot records `team`, `active_release`, `generated_at`,
-`sync_started_at`, `pr_hygiene`, `github_read_errors`, `totals`, and `graph`.
+`sync_started_at`, `pr_hygiene`, `github_read_errors`, `totals`, `graph`, and,
+when the active release has a `qa` block, `qa`.
 `generated_at` is stamped after GitHub and PR Hygiene are read, and the hygiene
 age limit applies at that time. The totals are
 `open_prs`, `unknown_prs` (no hygiene row), `release_prs`, and

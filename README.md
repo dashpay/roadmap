@@ -2,7 +2,8 @@
 
 Dash Roadmap Manager builds a release graph from the Decisions Register, GitHub,
 and PR Hygiene. It ranks actions, verifies meeting evidence, and renders a
-native Slack card. Platform configuration lives in `teams/platform/`.
+native Slack card. It also shows QA result counts for a release that configures
+them. Platform configuration lives in `teams/platform/`.
 [Architecture and data contracts](docs/SPEC.md)
 
 ## Setup

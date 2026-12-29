@@ -20,6 +20,16 @@ def state(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def offline_qa(monkeypatch):
+    from dash_roadmap import qa
+
+    def offline(url):
+        raise OSError("Tests do not read the QA dashboard")
+
+    monkeypatch.setattr(qa, "fetch_summary", offline)
+
+
+@pytest.fixture(autouse=True)
 def offline_decisions(monkeypatch):
     from dash_roadmap import register, sync
 

@@ -25,6 +25,7 @@ from .pr_hygiene import (
     read_snapshot,
     timestamp,
 )
+from .qa import read_qa
 from .register import read_register
 from .state_guard import HISTORY_FILE, UnsafeStatePathError
 
@@ -255,6 +256,8 @@ def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
             github_errors[repo] = str(exc)
 
     hygiene = hygiene_reader(config.pr_hygiene, config.repos, now=now)
+    qa_settings = config.releases[config.active_release].get("qa")
+    qa = read_qa(qa_settings, config.active_release) if qa_settings else None
     # Stamped after the reads: PR Hygiene may publish while GitHub is being read,
     # and an input newer than the snapshot would be masked as out of date.
     collected_at = now or datetime.now(UTC)
@@ -270,6 +273,8 @@ def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
         | missing_hygiene(config, lookups),
         "github_read_errors": github_errors, "totals": totals,
     }
+    if qa is not None:
+        snapshot["qa"] = qa
     snapshot["graph"] = graph_section(config, live_prs, hygiene, snapshot, collected_at)
     totals["release_prs_linked"] = sum(
         pr["open"] is True and pr["in_release"] is True and bool(pr["epics"])
