@@ -77,7 +77,7 @@ def test_duplicate_yaml_mapping_keys(team_files):
 
 def test_canonical_platform_and_another_team(team_files, platform):
     assert len(platform.releases) == 5 and len(platform.overlay["gates"]) == 9
-    assert platform.active_gates == ["5.2 Testing (Dec 15)", "5.2 Release"]
+    assert platform.active_gates == ["5.2 Testing", "5.2 Release"]
     assert platform.pr_hygiene["max_snapshot_age_hours"] == 3
     root, directory = team_files
     other = directory.with_name("mobile")
