@@ -3,6 +3,7 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -28,13 +29,14 @@ from dash_roadmap import cli, slack, sync
 from dash_roadmap.dev_workflow import load_snapshot, render_show
 from dash_roadmap.github_client import GitHubClient, IncompleteReadError
 from dash_roadmap.local_config import load_local
-from dash_roadmap.pr_hygiene import isoformat
+from dash_roadmap.pr_hygiene import isoformat, read_snapshot
 from dash_roadmap.slack import SlackError
 
 ROOT = Path(__file__).resolve().parents[1]
 DUPLICATE = (1, {"ok": False, "error_code": "delivery_already_attempted"})
 SYNC_KEYS = set("""ok team status open_prs unknown_prs github_read_errors register_available
-    graph_epics graph_prs graph_linked_prs gates_overdue actions_p0 actions_p1 actions_p2""".split())
+    graph_epics graph_prs graph_linked_prs gates_overdue actions_p0 actions_p1 actions_p2
+    release_prs pr_hygiene_code pr_hygiene_age_minutes""".split())
 CARD_KEYS = set("""ok team card status verdict gates_overdue epics_open actions_p0 actions_p1 actions_p2
     signals signals_rejected warnings_count""".split())
 
@@ -154,6 +156,39 @@ def test_missing_threshold(state, monkeypatch, capsys, count, missing, max_abs, 
     assert "other-org/app#1" in saved["graph"]["prs"]
     assert saved["graph"]["coverage"]["github"] is not (failed or extra_failed)
     assert code == exit_code and output.keys() == SYNC_KEYS and output["open_prs"] == count
+    assert output["pr_hygiene_code"] == ("missing_prs" if exceeded else None)
+
+
+@pytest.mark.parametrize("age,code,unknown,exit_code", [
+    (timedelta(minutes=5), None, 0, 0),
+    (timedelta(hours=3, minutes=31), "expired", 3, 3),
+    (None, "unavailable", 3, 3),
+])
+def test_sync_says_why_every_pr_is_unknown(state, monkeypatch, capsys, age, code, unknown, exit_code):
+    cfg, client, _ = sources(monkeypatch, count=3, data=payloads())
+    cfg.pr_hygiene["base_url"] = "https://example.com"
+    published = None if age is None else isoformat(NOW - age)
+
+    def fetch(_, endpoint):
+        if published is None:
+            raise OSError("Synthetic outage")
+        rows = {
+            "repos": [{"repo": REPO, "stale": False, "data_as_of": published}],
+            "prs": [{"key": f"{REPO}#{n}", "repo": REPO, "number": n, "stage": "review",
+                     "objectors": [], "blockers": [], "asks": []} for n in (1, 2, 3)],
+            "people": [],
+        }
+        return {"generated_at": published, endpoint: rows[endpoint], "stale_repos": []}
+
+    monkeypatch.setattr(cli, "sync", lambda config, guard, github: sync.sync(
+        config, guard, github, now=NOW, hygiene_reader=partial(read_snapshot, fetch=fetch)))
+
+    exit_status, output = result(state, capsys, "sync")
+
+    assert (exit_status, output["open_prs"], output["unknown_prs"]) == (exit_code, 3, unknown)
+    assert output["pr_hygiene_code"] == code
+    assert output["pr_hygiene_age_minutes"] == (None if age is None else age // timedelta(minutes=1))
+    assert output["release_prs"] == 3
 
 
 @pytest.mark.parametrize("seeded", [False, True])

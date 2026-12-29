@@ -55,9 +55,17 @@ set -a && . "$HOME/.dash-roadmap/slack.env" && set +a && env -u DASH_ROADMAP_SLA
 `--bot-safe` success includes `ok: true`. The command-specific fields are:
 
 - `sync` emits `team`, `status`, `open_prs`, `unknown_prs`,
-  `github_read_errors`, `register_available`, `graph_epics`, `graph_prs`,
+  `github_read_errors`, `release_prs`, `pr_hygiene_code`,
+  `pr_hygiene_age_minutes`, `register_available`, `graph_epics`, `graph_prs`,
   `graph_linked_prs`, `gates_overdue`, `actions_p0`, `actions_p1`, and
   `actions_p2`.
+- `pr_hygiene_code` is `null` when PR Hygiene is usable. Otherwise it is
+  `expired`, `stale`, `mixed`, `missing_prs`, or `unavailable`, and it says why
+  `unknown_prs` is high: with `expired`, the whole feed or a repository is older
+  than `max_snapshot_age_hours`, not missing those PRs.
+  `pr_hygiene_age_minutes` is the age of its oldest timestamp, or `null`.
+- `graph_linked_prs` counts open release PRs linked to an epic; compare it with
+  `release_prs`. `graph_prs` also counts merged and closed PRs.
 - `fetch-transcripts` emits `team`, `status`, `dry_run`, `listed`,
   `already_processed`, `fetched`, `would_fetch`, `skipped`, `skipped_stubs`,
   `calendar_events`, `calendar_docs`, `search_files`, and `last_modified_time`.

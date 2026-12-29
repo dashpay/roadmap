@@ -12,12 +12,19 @@ from .graph import (
     effective,
     ensure_serializable,
     failed_graph,
+    hygiene_metadata,
     pr_stacks,
     valid_history_parts,
     valid_time,
     with_history,
 )
-from .pr_hygiene import hygiene_degradation_reasons, isoformat, read_snapshot, timestamp
+from .pr_hygiene import (
+    hygiene_degradation_reasons,
+    isoformat,
+    nanoseconds,
+    read_snapshot,
+    timestamp,
+)
 from .register import read_register
 from .state_guard import HISTORY_FILE, UnsafeStatePathError
 
@@ -64,6 +71,20 @@ def missing_hygiene(config, lookups):
     max_pct = config.pr_hygiene.get("max_missing_prs_pct", 10.0)
     return {"missing_prs_count": missing,
             "missing_prs_exceeded": missing > max_count or (total > 0 and 100 * missing / total > max_pct)}
+
+
+def hygiene_diagnosis(config, hygiene, snapshot, now):
+    """Why PR Hygiene could not be used and how old it is, so unknown PRs are not mistaken for missing rows."""
+    usable = not hygiene_degradation_reasons(snapshot, include_github=False)
+    metadata = hygiene_metadata(config, hygiene, usable, now)
+    code, oldest = metadata["code"], metadata["oldest_at"]
+    if not hygiene.available and code not in ("expired", "mixed"):
+        # A feed that was not read marks every repository stale as well.
+        code = "unavailable"
+    elif code == "unavailable":
+        code = "missing_prs"
+    age = None if oldest is None else max(0, (nanoseconds(isoformat(now)) - nanoseconds(oldest)) // (60 * 10**9))
+    return {"pr_hygiene_code": code, "pr_hygiene_age_minutes": age}
 
 
 def read_saved_snapshot(state, path):
@@ -252,4 +273,5 @@ def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
                or (config.decisions.get("enabled") is True and not counts["register_available"]))
     return {"team": config.team, "status": "partial" if partial else "complete",
             "github_read_errors": github_errors, "pr_hygiene": snapshot["pr_hygiene"],
+            **hygiene_diagnosis(config, hygiene, snapshot, collected_at),
             **totals, **counts, "warnings": warnings}
