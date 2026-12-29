@@ -217,11 +217,19 @@ def write_graph_history(state, graph, kept, warnings):
             warnings.append("graph_history_failed")
 
 
+def sync_order(snapshot):
+    """When a snapshot's sync began, which orders overlapping syncs by how recent their reads are."""
+    if snapshot is None:
+        return None
+    # A snapshot without `sync_started_at` was stamped when its sync began.
+    return snapshot_time({"generated_at": snapshot.get("sync_started_at", snapshot.get("generated_at"))})
+
+
 def publish_snapshot(state, snapshot, warnings):
     now = snapshot_time(snapshot)
     previous = read_saved_snapshot(state, SNAPSHOT)
-    previous_time = snapshot_time(previous)
-    if previous_time is not None and previous_time >= now:
+    previous_start = sync_order(previous)
+    if previous_start is not None and previous_start >= sync_order(snapshot):
         raise StaleSyncWriteError("A newer or equally recent roadmap snapshot already exists")
     graph, kept, read_failed = read_graph_history(state, snapshot["graph"], previous, now[0], warnings)
     snapshot["graph"] = graph
@@ -233,6 +241,7 @@ def publish_snapshot(state, snapshot, warnings):
 
 def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
     state.validate()
+    started_at = now or datetime.now(UTC)
     warnings, github_errors, live_prs = [], {}, {}
     for repo in config.repos:
         try:
@@ -249,13 +258,14 @@ def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
     # Stamped after the reads: PR Hygiene may publish while GitHub is being read,
     # and an input newer than the snapshot would be masked as out of date.
     collected_at = now or datetime.now(UTC)
+    hygiene.expire(collected_at, config.pr_hygiene["max_snapshot_age_hours"])
     lookups = {identity: hygiene.lookup(identity) for identity in live_prs}
     in_release, _ = pr_stacks(live_prs, config.releases[config.active_release])
     totals = {"open_prs": len(live_prs), "unknown_prs": sum(row is None for row, _ in lookups.values()),
               "release_prs": len(in_release), "release_prs_linked": 0}
     snapshot = {
         "schema_version": SCHEMA_VERSION, "team": config.team, "active_release": config.active_release,
-        "generated_at": isoformat(collected_at),
+        "generated_at": isoformat(collected_at), "sync_started_at": isoformat(started_at),
         "pr_hygiene": hygiene.metadata() | {"dashboard_url": config.pr_hygiene["dashboard_url"]}
         | missing_hygiene(config, lookups),
         "github_read_errors": github_errors, "totals": totals,

@@ -386,18 +386,9 @@ def test_action_days_keep_last_item_decision_during_incomplete_read(monkeypatch,
 
 def test_pr_days_pause_on_hygiene_failure(monkeypatch, state):
     data = payloads(epics=[epic(102, items=[item(801, "pullRequest")])])
-    original = sync.graph_section
-
-    def fresh_feed(config, prs, feed, snapshot, now):
-        for endpoint in feed.endpoint_timestamps:
-            feed.endpoint_timestamps[endpoint] = isoformat(now)
-        feed.repo_data[REPO]["data_as_of"] = isoformat(now)
-        return original(config, prs, feed, snapshot, now)
-
-    monkeypatch.setattr(sync, "graph_section", fresh_feed)
     for offset, healthy, expected in [(0, True, 1), (1, False, 1), (2, True, 2), (3, True, 3)]:
         now = NOW + timedelta(days=offset)
-        run_sync(monkeypatch, state, data, now, hygiene_ok=healthy)
+        run_sync(monkeypatch, state, data, now, hygiene_ok=healthy, published=now)
         stored = state.read_json(sync.SNAPSHOT)["graph"]
         assert stored["action_days"][f"review:{key(801)}"] == expected
         rows = indexed(actions.prebatch(graph.effective(stored, now)))

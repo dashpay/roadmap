@@ -78,7 +78,9 @@ completely. An incomplete collection drops that repository's entire PR read.
 Register lists have independent completeness checks.
 
 The version 2 snapshot records `team`, `active_release`, `generated_at`,
-`pr_hygiene`, `github_read_errors`, `totals`, and `graph`. The totals are
+`sync_started_at`, `pr_hygiene`, `github_read_errors`, `totals`, and `graph`.
+`generated_at` is stamped after GitHub and PR Hygiene are read, and the hygiene
+age limit applies at that time. The totals are
 `open_prs`, `unknown_prs` (no hygiene row), `release_prs`, and
 `release_prs_linked`. Open PRs in completely read configured repositories
 form the denominator for the missing-hygiene check. A run exceeds the limit
@@ -86,8 +88,8 @@ when missing rows exceed the absolute limit or, with a nonzero denominator,
 exceed the percentage limit. The snapshot always records the boolean
 `missing_prs_exceeded`.
 
-Sync publishes under `sync.lock` and refuses to overwrite an equal or newer
-snapshot. It returns `3` after publishing if GitHub or hygiene is incomplete,
+Sync publishes under `sync.lock` and refuses to overwrite a snapshot whose sync
+started at the same time or later. It returns `3` after publishing if GitHub or hygiene is incomplete,
 the enabled register's roadmap or decisions endpoint is unread, or graph
 construction fails. Successful complete runs return `0`. Unsafe paths and
 invalid config return `2`. Other fatal errors return `1`.

@@ -439,10 +439,14 @@ class OfflineGitHub:
         return [live(801, closing=[gh_identity(1101)])]
 
 
-def run_sync(monkeypatch, state, data, now=NOW, *, hygiene_ok=True):
+def run_sync(monkeypatch, state, data, now=NOW, *, hygiene_ok=True, published=None):
     cfg, _, _, feed = world()
     cfg = replace(cfg, pr_hygiene=cfg.pr_hygiene | {"dashboard_url": "https://hygiene.example.invalid/"})
     feed.available = hygiene_ok
+    if published is not None:
+        feed.endpoint_timestamps = dict.fromkeys(feed.endpoint_timestamps, isoformat(published))
+        for row in feed.repo_data.values():
+            row["data_as_of"] = isoformat(published)
     register, _ = read(monkeypatch, data)
     monkeypatch.setattr(sync, "read_register", lambda *args, **kwargs: register)
     result = sync.sync(cfg, state, OfflineGitHub(), hygiene_reader=lambda *args, **kwargs: feed, now=now)

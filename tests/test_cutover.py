@@ -45,6 +45,21 @@ def invoke(state, command, *args):
     return cli.main([command, "--team", "platform", "--state-dir", str(state.team_root.parent.parent), *args])
 
 
+def hygiene_feed(published):
+    def fetch(_, endpoint):
+        if published is None:
+            raise OSError("Synthetic outage")
+        rows = {
+            "repos": [{"repo": REPO, "stale": False, "data_as_of": published}],
+            "prs": [{"key": f"{REPO}#{n}", "repo": REPO, "number": n, "stage": "review",
+                     "objectors": [], "blockers": [], "asks": []} for n in (1, 2, 3)],
+            "people": [],
+        }
+        return {"generated_at": published, endpoint: rows[endpoint], "stale_repos": []}
+
+    return fetch
+
+
 def result(state, capsys, command, *args):
     code = invoke(state, command, "--bot-safe", *args)
     captured = capsys.readouterr()
@@ -169,19 +184,8 @@ def test_sync_says_why_every_pr_is_unknown(state, monkeypatch, capsys, age, code
     cfg.pr_hygiene["base_url"] = "https://example.com"
     published = None if age is None else isoformat(NOW - age)
 
-    def fetch(_, endpoint):
-        if published is None:
-            raise OSError("Synthetic outage")
-        rows = {
-            "repos": [{"repo": REPO, "stale": False, "data_as_of": published}],
-            "prs": [{"key": f"{REPO}#{n}", "repo": REPO, "number": n, "stage": "review",
-                     "objectors": [], "blockers": [], "asks": []} for n in (1, 2, 3)],
-            "people": [],
-        }
-        return {"generated_at": published, endpoint: rows[endpoint], "stale_repos": []}
-
     monkeypatch.setattr(cli, "sync", lambda config, guard, github: sync.sync(
-        config, guard, github, now=NOW, hygiene_reader=partial(read_snapshot, fetch=fetch)))
+        config, guard, github, now=NOW, hygiene_reader=partial(read_snapshot, fetch=hygiene_feed(published))))
 
     exit_status, output = result(state, capsys, "sync")
 

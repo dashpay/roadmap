@@ -1,13 +1,14 @@
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from graph_fixture import NOW, REPO, live, payloads
-from test_cutover import sources
+from test_cutover import hygiene_feed, sources
 
 from dash_roadmap import sync
 from dash_roadmap.graph import effective
-from dash_roadmap.pr_hygiene import isoformat, timestamp
+from dash_roadmap.pr_hygiene import isoformat, read_snapshot, timestamp
 from dash_roadmap.state_guard import UnsafeStatePathError
 from dash_roadmap.sync import read_saved_snapshot
 
@@ -43,6 +44,37 @@ def test_sync_accepts_hygiene_published_while_github_was_being_read(state, monke
 
     graph = state.read_json(sync.SNAPSHOT)["graph"]
     assert effective(graph, timestamp(graph["generated_at"])[0])["coverage"]["hygiene"] is True
+
+
+def test_sync_does_not_overwrite_a_sync_that_started_later(state, monkeypatch):
+    cfg, client, hygiene = sources(monkeypatch, count=1, data=payloads())
+    newer = SimpleNamespace(open_prs=lambda repo: [live(1), live(2)])
+
+    def reader_overtaken_by_newer_sync(*args, **kwargs):
+        sync.sync(cfg, state, newer, hygiene_reader=Mock(return_value=hygiene))
+        return hygiene
+
+    with pytest.raises(sync.StaleSyncWriteError):
+        sync.sync(cfg, state, client, hygiene_reader=reader_overtaken_by_newer_sync)
+
+    assert state.read_json(sync.SNAPSHOT)["totals"]["open_prs"] == 2
+
+
+def test_sync_applies_the_hygiene_age_limit_when_the_snapshot_is_stamped(state, monkeypatch):
+    cfg, client, _ = sources(monkeypatch, count=3, data=payloads())
+    cfg.pr_hygiene["base_url"] = "https://example.com"
+
+    def reader_just_inside_the_limit(settings, repos, **kwargs):
+        read_at = datetime.now(UTC)
+        published = isoformat(read_at - timedelta(hours=settings["max_snapshot_age_hours"]))
+        return read_snapshot(settings, repos, fetch=hygiene_feed(published), now=read_at)
+
+    result = sync.sync(cfg, state, client, hygiene_reader=reader_just_inside_the_limit)
+
+    assert (result["status"], result["pr_hygiene_code"], result["unknown_prs"]) == ("partial", "expired", 3)
+    saved = state.read_json(sync.SNAPSHOT)
+    assert saved["pr_hygiene"]["available"] is False
+    assert saved["graph"]["coverage"]["hygiene"] is False
 
 
 def test_sync_classifies_milestone_when_release_omits_branches(state, monkeypatch):
