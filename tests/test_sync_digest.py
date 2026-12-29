@@ -1,11 +1,13 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
-from graph_fixture import NOW, live, payloads
+from graph_fixture import NOW, REPO, live, payloads
 from test_cutover import sources
 
 from dash_roadmap import sync
+from dash_roadmap.graph import effective
+from dash_roadmap.pr_hygiene import isoformat, timestamp
 from dash_roadmap.state_guard import UnsafeStatePathError
 from dash_roadmap.sync import read_saved_snapshot
 
@@ -25,6 +27,22 @@ def test_sync_does_not_pin_reader_time_before_github_finishes(state, monkeypatch
     reader = Mock(return_value=hygiene)
     sync.sync(cfg, state, client, hygiene_reader=reader)
     reader.assert_called_once_with(cfg.pr_hygiene, cfg.repos, now=None)
+
+
+def test_sync_accepts_hygiene_published_while_github_was_being_read(state, monkeypatch):
+    cfg, client, hygiene = sources(monkeypatch, count=1, data=payloads())
+
+    def reader(*args, **kwargs):
+        published = isoformat(datetime.now(UTC))
+        hygiene.generated_at = published
+        hygiene.endpoint_timestamps = dict.fromkeys(hygiene.endpoint_timestamps, published)
+        hygiene.repo_data[REPO]["data_as_of"] = published
+        return hygiene
+
+    sync.sync(cfg, state, client, hygiene_reader=reader)
+
+    graph = state.read_json(sync.SNAPSHOT)["graph"]
+    assert effective(graph, timestamp(graph["generated_at"])[0])["coverage"]["hygiene"] is True
 
 
 def test_sync_classifies_milestone_when_release_omits_branches(state, monkeypatch):

@@ -212,7 +212,6 @@ def publish_snapshot(state, snapshot, warnings):
 
 def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
     state.validate()
-    started_at = now or datetime.now(UTC)
     warnings, github_errors, live_prs = [], {}, {}
     for repo in config.repos:
         try:
@@ -226,18 +225,21 @@ def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
             github_errors[repo] = str(exc)
 
     hygiene = hygiene_reader(config.pr_hygiene, config.repos, now=now)
+    # Stamped after the reads: PR Hygiene may publish while GitHub is being read,
+    # and an input newer than the snapshot would be masked as out of date.
+    collected_at = now or datetime.now(UTC)
     lookups = {identity: hygiene.lookup(identity) for identity in live_prs}
     in_release, _ = pr_stacks(live_prs, config.releases[config.active_release])
     totals = {"open_prs": len(live_prs), "unknown_prs": sum(row is None for row, _ in lookups.values()),
               "release_prs": len(in_release), "release_prs_linked": 0}
     snapshot = {
         "schema_version": SCHEMA_VERSION, "team": config.team, "active_release": config.active_release,
-        "generated_at": isoformat(started_at),
+        "generated_at": isoformat(collected_at),
         "pr_hygiene": hygiene.metadata() | {"dashboard_url": config.pr_hygiene["dashboard_url"]}
         | missing_hygiene(config, lookups),
         "github_read_errors": github_errors, "totals": totals,
     }
-    snapshot["graph"] = graph_section(config, live_prs, hygiene, snapshot, started_at)
+    snapshot["graph"] = graph_section(config, live_prs, hygiene, snapshot, collected_at)
     totals["release_prs_linked"] = sum(
         pr["open"] is True and pr["in_release"] is True and bool(pr["epics"])
         for pr in snapshot["graph"]["prs"].values()
@@ -245,7 +247,7 @@ def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
     with state.lock("sync.lock"):
         publish_snapshot(state, snapshot, warnings)
 
-    counts = graph_counts(snapshot["graph"], started_at)
+    counts = graph_counts(snapshot["graph"], collected_at)
     partial = (bool(hygiene_degradation_reasons(snapshot)) or snapshot["graph"]["error"] is not None
                or (config.decisions.get("enabled") is True and not counts["register_available"]))
     return {"team": config.team, "status": "partial" if partial else "complete",
