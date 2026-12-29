@@ -210,6 +210,7 @@ attempt was recorded, wait for a later UTC date before resuming a rollback.
 | Questions unread | The freshness line names questions. The card suppresses answer and close-out actions. The verdict rule is unchanged. |
 | Expectations unread | The freshness line names expectations. A past active blocking gate with open epics becomes uncertain and the verdict is `Unknown`. Actions based on the uncertain date are suppressed. |
 | GitHub repository unread | Card verdict `Unknown`. The card can still show supported register actions and standup signals. |
+| QA summary missing, invalid, or older than `max_age_hours` | The card heading reads `QA data unavailable`. The verdict, actions, and exit codes do not change. |
 
 ### Bot-safe output
 

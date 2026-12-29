@@ -246,7 +246,7 @@ def run_card(args, config, state, artifacts, emit):
         signal_set = load_signals(snapshot, state, folder, fingerprint, graph)
         if signal_set.signals:
             active_files = active_transcripts(state, args.team, folder, fingerprint)
-    card = Card(graph, config, now, signal_set, active_files)
+    card = Card(graph, config, now, signal_set, active_files, qa=snapshot.get("qa"))
     counts = card.counts(signal_set)
     if args.summary_only:
         emit(counts)

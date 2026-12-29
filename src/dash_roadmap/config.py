@@ -183,7 +183,7 @@ def validate_releases(data):
     active_gates = strings(data["active_gates"], nonempty=True)
     lead = None
     for release in sequence(data["releases"]):
-        object_keys(release, "id milestone theme target_date gates", ("protocol", "branches", "lead"))
+        object_keys(release, "id milestone theme target_date gates", ("protocol", "branches", "lead", "qa"))
         release_id = string(release["id"])
         require(SLUG.fullmatch(release_id) and release_id not in releases,
                 f"Invalid or duplicate release: {release_id}")
@@ -193,6 +193,10 @@ def validate_releases(data):
         string(release["theme"])
         strings(release.get("branches", []))
         target_date(release["target_date"])
+        if "qa" in release:
+            qa = object_keys(release["qa"], "url max_age_hours")
+            https_url(qa["url"])
+            positive_int(qa["max_age_hours"])
         if release.get("protocol") is not None:
             positive_int(release["protocol"])
         if release_id == active or "lead" in release:

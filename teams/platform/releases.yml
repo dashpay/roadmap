@@ -10,6 +10,7 @@ releases:
     theme: PQAI and real-time
     lead: shumkov
     target_date: "2027-01-15"
+    qa: {url: "https://dashpay.github.io/qa-dashboard-site/qa-summary.json", max_age_hours: 24}
     gates:
       - {name: "5.2 Testing", label: Testing, target_date: "2027-01-15", blocking: true,
          epics: [R-1, R-2, R-3, R-13, R-14, R-15, R-16, R-17, R-18]}
