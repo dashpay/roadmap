@@ -1,7 +1,7 @@
 schema_version: 1
 team: platform
 active_release: "5.2"
-active_gates: ["5.2 Testing (Dec 15)", "5.2 Release"]
+active_gates: ["5.2 Testing", "5.2 Release"]
 releases:
   - id: "5.2"
     branches: [v5.2-dev]
@@ -11,7 +11,7 @@ releases:
     lead: shumkov
     target_date: "2027-01-15"
     gates:
-      - {name: "5.2 Testing (Dec 15)", label: Testing, target_date: "2026-12-15", blocking: true,
+      - {name: "5.2 Testing", label: Testing, target_date: "2027-01-15", blocking: true,
          epics: [R-1, R-2, R-3, R-13, R-14, R-15, R-16, R-17, R-18]}
       - {name: "5.2 Release", label: Release, target_date: "2027-01-15", blocking: true,
          epics: [R-10, R-12, R-25, R-32]}

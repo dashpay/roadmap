@@ -82,6 +82,21 @@ class HygieneSnapshot:
     def repo_available(self, repo):
         return self.available and repo not in self.stale_repos and repo not in self.expired_repos
 
+    def expire(self, now, max_age_hours):
+        """Apply the age limit again at `now`: a feed can cross it between being read and being used."""
+        if not self.available:
+            return
+        window = (now - timedelta(hours=max_age_hours), "000"), (now, "000")
+
+        def outdated(value):
+            return value is None or not window[0] <= timestamp(value) <= window[1]
+
+        self.expired_repos.update(repo for repo, row in self.repo_data.items() if outdated(row.get("data_as_of")))
+        endpoints = [name for name, value in self.endpoint_timestamps.items() if value and outdated(value)]
+        if endpoints:
+            self.available = False
+            self.error = "PR Hygiene endpoint timestamps outside the allowed age: " + ", ".join(endpoints)
+
     def lookup(self, key):
         if not self.repo_available(key[0]):
             return None, "pr_hygiene_unavailable"

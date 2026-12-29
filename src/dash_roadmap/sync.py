@@ -12,12 +12,19 @@ from .graph import (
     effective,
     ensure_serializable,
     failed_graph,
+    hygiene_metadata,
     pr_stacks,
     valid_history_parts,
     valid_time,
     with_history,
 )
-from .pr_hygiene import hygiene_degradation_reasons, isoformat, read_snapshot, timestamp
+from .pr_hygiene import (
+    hygiene_degradation_reasons,
+    isoformat,
+    nanoseconds,
+    read_snapshot,
+    timestamp,
+)
 from .register import read_register
 from .state_guard import HISTORY_FILE, UnsafeStatePathError
 
@@ -64,6 +71,20 @@ def missing_hygiene(config, lookups):
     max_pct = config.pr_hygiene.get("max_missing_prs_pct", 10.0)
     return {"missing_prs_count": missing,
             "missing_prs_exceeded": missing > max_count or (total > 0 and 100 * missing / total > max_pct)}
+
+
+def hygiene_diagnosis(config, hygiene, snapshot, now):
+    """Why PR Hygiene could not be used and how old it is, so unknown PRs are not mistaken for missing rows."""
+    usable = not hygiene_degradation_reasons(snapshot, include_github=False)
+    metadata = hygiene_metadata(config, hygiene, usable, now)
+    code, oldest = metadata["code"], metadata["oldest_at"]
+    if not hygiene.available and code not in ("expired", "mixed"):
+        # A feed that was not read marks every repository stale as well.
+        code = "unavailable"
+    elif code == "unavailable":
+        code = "missing_prs"
+    age = None if oldest is None else max(0, (nanoseconds(isoformat(now)) - nanoseconds(oldest)) // (60 * 10**9))
+    return {"pr_hygiene_code": code, "pr_hygiene_age_minutes": age}
 
 
 def read_saved_snapshot(state, path):
@@ -196,11 +217,19 @@ def write_graph_history(state, graph, kept, warnings):
             warnings.append("graph_history_failed")
 
 
+def sync_order(snapshot):
+    """When a snapshot's sync began, which orders overlapping syncs by how recent their reads are."""
+    if snapshot is None:
+        return None
+    # A snapshot without `sync_started_at` was stamped when its sync began.
+    return snapshot_time({"generated_at": snapshot.get("sync_started_at", snapshot.get("generated_at"))})
+
+
 def publish_snapshot(state, snapshot, warnings):
     now = snapshot_time(snapshot)
     previous = read_saved_snapshot(state, SNAPSHOT)
-    previous_time = snapshot_time(previous)
-    if previous_time is not None and previous_time >= now:
+    previous_start = sync_order(previous)
+    if previous_start is not None and previous_start >= sync_order(snapshot):
         raise StaleSyncWriteError("A newer or equally recent roadmap snapshot already exists")
     graph, kept, read_failed = read_graph_history(state, snapshot["graph"], previous, now[0], warnings)
     snapshot["graph"] = graph
@@ -226,18 +255,22 @@ def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
             github_errors[repo] = str(exc)
 
     hygiene = hygiene_reader(config.pr_hygiene, config.repos, now=now)
+    # Stamped after the reads: PR Hygiene may publish while GitHub is being read,
+    # and an input newer than the snapshot would be masked as out of date.
+    collected_at = now or datetime.now(UTC)
+    hygiene.expire(collected_at, config.pr_hygiene["max_snapshot_age_hours"])
     lookups = {identity: hygiene.lookup(identity) for identity in live_prs}
     in_release, _ = pr_stacks(live_prs, config.releases[config.active_release])
     totals = {"open_prs": len(live_prs), "unknown_prs": sum(row is None for row, _ in lookups.values()),
               "release_prs": len(in_release), "release_prs_linked": 0}
     snapshot = {
         "schema_version": SCHEMA_VERSION, "team": config.team, "active_release": config.active_release,
-        "generated_at": isoformat(started_at),
+        "generated_at": isoformat(collected_at), "sync_started_at": isoformat(started_at),
         "pr_hygiene": hygiene.metadata() | {"dashboard_url": config.pr_hygiene["dashboard_url"]}
         | missing_hygiene(config, lookups),
         "github_read_errors": github_errors, "totals": totals,
     }
-    snapshot["graph"] = graph_section(config, live_prs, hygiene, snapshot, started_at)
+    snapshot["graph"] = graph_section(config, live_prs, hygiene, snapshot, collected_at)
     totals["release_prs_linked"] = sum(
         pr["open"] is True and pr["in_release"] is True and bool(pr["epics"])
         for pr in snapshot["graph"]["prs"].values()
@@ -245,9 +278,10 @@ def sync(config, state, client, *, hygiene_reader=read_snapshot, now=None):
     with state.lock("sync.lock"):
         publish_snapshot(state, snapshot, warnings)
 
-    counts = graph_counts(snapshot["graph"], started_at)
+    counts = graph_counts(snapshot["graph"], collected_at)
     partial = (bool(hygiene_degradation_reasons(snapshot)) or snapshot["graph"]["error"] is not None
                or (config.decisions.get("enabled") is True and not counts["register_available"]))
     return {"team": config.team, "status": "partial" if partial else "complete",
             "github_read_errors": github_errors, "pr_hygiene": snapshot["pr_hygiene"],
+            **hygiene_diagnosis(config, hygiene, snapshot, collected_at),
             **totals, **counts, "warnings": warnings}

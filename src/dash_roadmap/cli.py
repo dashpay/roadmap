@@ -166,6 +166,7 @@ def bot_safe_supported(args):
 def sync_summary(result):
     return {"team": result["team"], "status": result["status"], "open_prs": result["open_prs"],
             "unknown_prs": result["unknown_prs"], "github_read_errors": len(result["github_read_errors"]),
+            **{key: result[key] for key in ("release_prs", "pr_hygiene_code", "pr_hygiene_age_minutes")},
             **{key: result[key] for key in (*GRAPH_COUNTS, *ACTION_COUNTS)}}
 
 
